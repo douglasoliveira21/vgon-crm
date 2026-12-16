@@ -619,7 +619,9 @@ func SendTextMessage(svc *services.Container) fiber.Handler {
 				WHERE c.id = $1 AND c.company_id = $2
 			`, conversationID, companyID).Scan(&phone, &instanceName)
 
-			if channelType != "email" {
+			// The widget has no phone or instance: the visitor gets the
+			// message through the WebSocket broadcast and polling below.
+			if channelType != "email" && channelType != "webchat" {
 				// Without this the lookup failing just skipped the send: the
 				// message stayed stored as 'sent', the WebSocket had already
 				// announced it, and the handler returned success — so the
@@ -705,6 +707,33 @@ func SendTextMessage(svc *services.Container) fiber.Handler {
 	}
 }
 
+func isWebchatConversation(db *sql.DB, conversationID, companyID string) bool {
+	var channelType string
+	_ = db.QueryRow(`
+		SELECT COALESCE(ch.type, '')
+		FROM conversations c
+		LEFT JOIN channels ch ON c.channel_id = ch.id
+		WHERE c.id = $1 AND c.company_id = $2
+	`, conversationID, companyID).Scan(&channelType)
+	return channelType == "webchat"
+}
+
+// widgetMediaLinkTTL stays under the 10 minutes MediaProxy accepts.
+const widgetMediaLinkTTL = 9 * time.Minute
+
+// pushMediaToWidget delivers an attendant's file to the website visitor.
+func pushMediaToWidget(svc *services.Container, conversationID, companyID, userID, msgID, content, mediaType string) {
+	var agentName, agentAvatar string
+	_ = svc.DB.QueryRow("SELECT COALESCE(name, ''), COALESCE(avatar_url, '') FROM users WHERE id = $1", userID).Scan(&agentName, &agentAvatar)
+	svc.WSHub.BroadcastToRoom("widget:"+conversationID, "new_message", map[string]interface{}{
+		"id": msgID, "conversation_id": conversationID,
+		"sender_type": "user", "content": content, "message_type": mediaType,
+		"media_url":   signedMediaPath(msgID, companyID, svc.Config.JWTSecret, time.Now().Add(widgetMediaLinkTTL)),
+		"sender_name": agentName, "sender_avatar": agentAvatar,
+		"created_at": time.Now(),
+	})
+}
+
 func SendMediaMessage(svc *services.Container) fiber.Handler {
 	return func(c *fiber.Ctx) error {
 		companyID := c.Locals("company_id").(string)
@@ -740,6 +769,7 @@ func SendMediaMessage(svc *services.Container) fiber.Handler {
 			JOIN whatsapp_instances wi ON wi.channel_id = ch.id
 			WHERE c.id = $1 AND c.company_id = $2
 		`, conversationID, companyID).Scan(&phone, &instanceName)
+		webchat := isWebchatConversation(svc.DB, conversationID, companyID)
 
 		// Save file to disk and send via WhatsApp
 		var savedFileName string
@@ -770,7 +800,11 @@ func SendMediaMessage(svc *services.Container) fiber.Handler {
 		// "sent" even when it never reached the customer — e.g. the channel
 		// wasn't connected, or Evolution API rejected the send.
 		var sendErr error
-		if phone == "" || instanceName == "" || savedFileName == "" {
+		if webchat {
+			if savedFileName == "" {
+				sendErr = fmt.Errorf("nenhum arquivo enviado")
+			}
+		} else if phone == "" || instanceName == "" || savedFileName == "" {
 			sendErr = fmt.Errorf("canal de WhatsApp não conectado para esta conversa")
 		} else {
 			baseURL := publicBaseURL(svc.Config.EvolutionWebhookURL)
@@ -809,6 +843,9 @@ func SendMediaMessage(svc *services.Container) fiber.Handler {
 
 		if sendErr != nil {
 			return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": sendErr.Error()})
+		}
+		if webchat {
+			pushMediaToWidget(svc, conversationID, companyID, userID, msgID, content, body.MediaType)
 		}
 
 		return c.Status(fiber.StatusCreated).JSON(fiber.Map{
@@ -876,8 +913,14 @@ func SendAudioMessage(svc *services.Container) fiber.Handler {
 
 		// Send audio via Evolution API using the public URL of the saved file
 		var externalID string
+		webchat := false
 		var sendErr error
-		if phone == "" || instanceName == "" || savedFileName == "" {
+		if isWebchatConversation(svc.DB, conversationID, companyID) {
+			webchat = true
+			if savedFileName == "" {
+				sendErr = fmt.Errorf("nenhum áudio enviado")
+			}
+		} else if phone == "" || instanceName == "" || savedFileName == "" {
 			sendErr = fmt.Errorf("canal de WhatsApp não conectado para esta conversa")
 		} else {
 			baseURL := publicBaseURL(svc.Config.EvolutionWebhookURL)
@@ -911,6 +954,9 @@ func SendAudioMessage(svc *services.Container) fiber.Handler {
 
 		if sendErr != nil {
 			return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": sendErr.Error()})
+		}
+		if webchat {
+			pushMediaToWidget(svc, conversationID, companyID, userID, msgID, "🎵 Áudio", "audio")
 		}
 
 		return c.Status(fiber.StatusCreated).JSON(fiber.Map{

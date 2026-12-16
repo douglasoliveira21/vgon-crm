@@ -45,6 +45,13 @@ type botFlowJobPayload struct {
 	Nodes          json.RawMessage `json:"nodes"`
 	Edges          json.RawMessage `json:"edges"`
 	StartNodeID    string          `json:"start_node_id"`
+	// ExecutionID ties a continuation (an answer or a finished delay) to the
+	// execution it belongs to. Empty on the first run of a flow.
+	ExecutionID string `json:"execution_id,omitempty"`
+	// PriorRuns is how often StartNodeID had already completed when this job
+	// was queued. It tells a retry of this job (skip the node) from a flow
+	// that looped back to the node on purpose (run it again).
+	PriorRuns int `json:"prior_runs,omitempty"`
 }
 
 func (e *BotEngine) EnableDurableJobs(queue *JobQueue) {
@@ -57,9 +64,7 @@ func (e *BotEngine) EnableDurableJobs(queue *JobQueue) {
 		if payload.FlowID == "" || payload.CompanyID == "" || payload.ConversationID == "" {
 			return fmt.Errorf("invalid automation payload")
 		}
-		e.executeFlowFrom(payload.FlowID, payload.TriggerType, payload.CompanyID,
-			payload.ConversationID, payload.ContactID, payload.InstanceName, payload.Phone,
-			payload.TriggerMessage, payload.Nodes, payload.Edges, payload.StartNodeID)
+		e.runFlow(payload)
 		return nil
 	})
 }
@@ -69,7 +74,8 @@ func (e *BotEngine) ResumeDurableExecutions() error {
 		SELECT flow.id, COALESCE(published.trigger_type, flow.trigger_type), flow.company_id, execution.conversation_id,
 		       execution.contact_id, COALESCE(instance.instance_name, ''), COALESCE(contact.phone, ''),
 		       COALESCE(published.nodes, flow.nodes), COALESCE(published.edges, flow.edges),
-		       COALESCE(execution.context ->> 'current_node_id', '')
+		       COALESCE(execution.context ->> 'current_node_id', ''),
+		       GREATEST(0, COALESCE(EXTRACT(EPOCH FROM (execution.context ->> 'resume_at')::timestamptz - NOW()), 0))::float8
 		FROM bot_executions execution
 		JOIN bot_flows flow ON flow.id = execution.flow_id
 		LEFT JOIN bot_flow_versions published
@@ -79,6 +85,12 @@ func (e *BotEngine) ResumeDurableExecutions() error {
 		  ON instance.channel_id = conversation.channel_id AND instance.company_id = flow.company_id
 		LEFT JOIN contacts contact ON contact.id = execution.contact_id
 		WHERE execution.status = 'running'
+		  AND NOT EXISTS (
+			SELECT 1 FROM durable_jobs job
+			WHERE job.job_type = 'automation.execute'
+			  AND job.status IN ('pending', 'processing')
+			  AND job.payload ->> 'execution_id' = execution.id::text
+		  )
 	`)
 	if err != nil {
 		return err
@@ -86,27 +98,40 @@ func (e *BotEngine) ResumeDurableExecutions() error {
 	defer rows.Close()
 	for rows.Next() {
 		var payload botFlowJobPayload
+		var remainingSeconds float64
 		if err := rows.Scan(&payload.FlowID, &payload.TriggerType, &payload.CompanyID,
 			&payload.ConversationID, &payload.ContactID, &payload.InstanceName, &payload.Phone,
-			&payload.Nodes, &payload.Edges, &payload.StartNodeID); err != nil {
+			&payload.Nodes, &payload.Edges, &payload.StartNodeID, &remainingSeconds); err != nil {
 			return err
 		}
-		e.enqueueFlow(payload)
+		e.enqueueFlowAt(payload, time.Now().Add(time.Duration(remainingSeconds*float64(time.Second))))
 	}
 	return rows.Err()
 }
 
 func (e *BotEngine) enqueueFlow(payload botFlowJobPayload) {
+	e.enqueueFlowAt(payload, time.Now())
+}
+
+func (e *BotEngine) enqueueFlowAt(payload botFlowJobPayload, at time.Time) {
+	if payload.ExecutionID != "" {
+		payload.PriorRuns = e.completedRuns(payload.ExecutionID, payload.StartNodeID)
+	}
 	if e.jobs == nil {
 		safe.Go("bot-flow", func() {
-			e.executeFlowFrom(payload.FlowID, payload.TriggerType, payload.CompanyID,
-				payload.ConversationID, payload.ContactID, payload.InstanceName, payload.Phone,
-				payload.TriggerMessage, payload.Nodes, payload.Edges, payload.StartNodeID)
+			time.Sleep(time.Until(at))
+			e.runFlow(payload)
 		})
 		return
 	}
 	key := payload.FlowID + ":" + payload.ConversationID
-	if _, err := e.jobs.Enqueue(payload.CompanyID, "automation.execute", key, payload, time.Now()); err != nil {
+	if payload.ExecutionID != "" {
+		// A continuation is often queued while the job that led to it is
+		// still finishing. Sharing that job's key would attach the new
+		// payload to a job about to be marked completed, losing it.
+		key = payload.ExecutionID + ":" + uuid.New().String()
+	}
+	if _, err := e.jobs.Enqueue(payload.CompanyID, "automation.execute", key, payload, at); err != nil {
 		log.Printf("[BOT] Failed to enqueue durable execution: %v", err)
 		e.finishLatestExecution(payload.FlowID, payload.ConversationID, "error")
 	}
@@ -262,7 +287,7 @@ func appendOptionsToMessage(message string, options []string) string {
 }
 
 func secondsUntilBusinessHours(startTime, endTime string) float64 {
-	now := time.Now()
+	now := businessNow()
 	startHour, startMinute := parseClock(startTime, 8, 0)
 	endHour, endMinute := parseClock(endTime, 18, 0)
 	start := time.Date(now.Year(), now.Month(), now.Day(), startHour, startMinute, 0, 0, now.Location())
@@ -293,7 +318,7 @@ func parseClock(value string, defaultHour, defaultMinute int) (int, int) {
 }
 
 func isWithinBusinessHours(startTime, endTime string) bool {
-	now := time.Now()
+	now := businessNow()
 	startHour, startMinute := parseClock(startTime, 8, 0)
 	endHour, endMinute := parseClock(endTime, 18, 0)
 	start := time.Date(now.Year(), now.Month(), now.Day(), startHour, startMinute, 0, 0, now.Location())
@@ -636,25 +661,6 @@ func stripMessageSignature(s string) string {
 	return s
 }
 
-func chooseNextNodeIDForResponse(outgoing []BotEdge, response string) string {
-	if len(outgoing) == 0 {
-		return ""
-	}
-	response = strings.TrimSpace(strings.ToLower(stripMessageSignature(response)))
-	if response != "" {
-		if idx, err := strconv.Atoi(stripSymbolEdges(response)); err == nil && idx >= 1 && idx <= len(outgoing) {
-			return outgoing[idx-1].Target
-		}
-		for _, edge := range outgoing {
-			text := strings.ToLower(edge.SourceHandle + " " + edge.TargetHandle + " " + edge.Label + " " + edge.ID)
-			if strings.Contains(text, response) {
-				return edge.Target
-			}
-		}
-	}
-	return outgoing[0].Target
-}
-
 func findStartNode(nodes []BotNode, edges []BotEdge, triggerType string) *BotNode {
 	triggerType = normalizeTriggerType(triggerType)
 	incoming := map[string]bool{}
@@ -682,7 +688,15 @@ func findStartNode(nodes []BotNode, edges []BotEdge, triggerType string) *BotNod
 	return &nodes[0]
 }
 
-func findNextNodeByPosition(current BotNode, nodes []BotNode, visited map[string]bool) *BotNode {
+// findNextNodeByPosition continues flows whose blocks were placed in sequence
+// but never connected. A block that already has an incoming connection belongs
+// to some branch and is never picked: jumping to it when another branch ends
+// would send the contact the messages of an option they did not choose.
+func findNextNodeByPosition(current BotNode, nodes []BotNode, edges []BotEdge, visited map[string]bool) *BotNode {
+	connected := make(map[string]bool, len(edges))
+	for _, edge := range edges {
+		connected[edge.Target] = true
+	}
 	currentX := current.Position["x"]
 	currentY := current.Position["y"]
 	bestScore := 1.0e18
@@ -690,7 +704,7 @@ func findNextNodeByPosition(current BotNode, nodes []BotNode, visited map[string
 
 	for i := range nodes {
 		candidate := nodes[i]
-		if candidate.ID == current.ID || visited[candidate.ID] || strings.HasPrefix(getNodeType(candidate), "trigger") {
+		if candidate.ID == current.ID || visited[candidate.ID] || connected[candidate.ID] || strings.HasPrefix(getNodeType(candidate), "trigger") {
 			continue
 		}
 
@@ -725,6 +739,8 @@ func (e *BotEngine) TriggerBot(companyID, conversationID, contactID, channelID, 
 		log.Printf("[BOT] Skipping automation for conversation %s because it is assigned to human attendance", conversationID)
 		return
 	}
+
+	message = normalizeBotInput(message)
 
 	if e.resumeWaitingExecution(companyID, conversationID, contactID, instanceName, phone, message) {
 		return
@@ -1047,11 +1063,12 @@ func (e *BotEngine) conversationHasHumanOwner(companyID, conversationID string) 
 }
 
 // executeFlow runs a bot flow
-func (e *BotEngine) executeFlow(flowID, triggerType, companyID, conversationID, contactID, instanceName, phone, triggerMessage string, nodesJSON, edgesJSON json.RawMessage) {
-	e.executeFlowFrom(flowID, triggerType, companyID, conversationID, contactID, instanceName, phone, triggerMessage, nodesJSON, edgesJSON, "")
-}
+func (e *BotEngine) runFlow(payload botFlowJobPayload) {
+	flowID, triggerType := payload.FlowID, payload.TriggerType
+	companyID, conversationID, contactID := payload.CompanyID, payload.ConversationID, payload.ContactID
+	instanceName, phone, triggerMessage := payload.InstanceName, payload.Phone, payload.TriggerMessage
+	nodesJSON, edgesJSON, startNodeID := payload.Nodes, payload.Edges, payload.StartNodeID
 
-func (e *BotEngine) executeFlowFrom(flowID, triggerType, companyID, conversationID, contactID, instanceName, phone, triggerMessage string, nodesJSON, edgesJSON json.RawMessage, startNodeID string) {
 	nodes, err := parseBotNodes(nodesJSON)
 	if err != nil {
 		log.Printf("[BOT] Failed to parse nodes for flow %s: %v", flowID, err)
@@ -1073,9 +1090,10 @@ func (e *BotEngine) executeFlowFrom(flowID, triggerType, companyID, conversation
 		SELECT id
 		FROM bot_executions
 		WHERE flow_id = $1 AND conversation_id = $2 AND status = 'running'
+		  AND ($3 = '' OR id::text = $3)
 		ORDER BY started_at DESC
 		LIMIT 1
-	`, flowID, conversationID).Scan(&execID)
+	`, flowID, conversationID, payload.ExecutionID).Scan(&execID)
 	if err != nil {
 		log.Printf("[BOT] Missing running execution for flow %s conversation %s", flowID, conversationID)
 		return
@@ -1128,8 +1146,30 @@ func (e *BotEngine) executeFlowFrom(flowID, triggerType, companyID, conversation
 
 		conditionResult := e.evaluateCondition(node, companyID, conversationID, contactID, triggerMessage)
 
-		alreadyCompleted := e.executionNodeCompleted(execID, node.ID)
+		priorRuns := 0
+		if steps == 1 {
+			priorRuns = payload.PriorRuns
+		}
+		alreadyCompleted := e.completedRuns(execID, node.ID) > priorRuns
 		if shouldExecuteFlowNode(alreadyCompleted, startNodeID != "", steps) {
+			if delay, timed := nodeDelayDuration(node); timed && delay > maxInlineDelay {
+				nextID := chooseNextNodeID(node, outgoingBySource[node.ID], nil, nodesByID)
+				if nextID == "" {
+					if nextNode := findNextNodeByPosition(node, nodes, edges, visited); nextNode != nil {
+						nextID = nextNode.ID
+					}
+				}
+				if nextID == "" {
+					break
+				}
+				e.recordExecutionEvent(execID, node.ID, "node_started", "running", nil)
+				if err := e.scheduleContinuation(payload, execID, nextID, delay); err != nil {
+					e.markExecutionError(execID, node.ID, err)
+					return
+				}
+				e.recordExecutionEvent(execID, node.ID, "node_finished", "completed", nil)
+				return
+			}
 			e.recordExecutionEvent(execID, node.ID, "node_started", "running", nil)
 			err := e.executeNode(node, companyID, conversationID, contactID, instanceName, phone)
 			if err != nil {
@@ -1165,13 +1205,13 @@ func (e *BotEngine) executeFlowFrom(flowID, triggerType, companyID, conversation
 
 		nextID := chooseNextNodeID(node, outgoingBySource[node.ID], conditionResult, nodesByID)
 		if nextID == "" {
-			nextNode := findNextNodeByPosition(node, nodes, visited)
+			nextNode := findNextNodeByPosition(node, nodes, edges, visited)
 			if nextNode == nil {
 				break
 			}
 			log.Printf("[BOT] Flow %s using position fallback from node %s to node %s", flowID, node.ID, nextNode.ID)
 			current = nextNode
-			time.Sleep(1 * time.Second)
+			pauseBeforeNode(*current)
 			continue
 		}
 		nextNode, ok := nodesByID[nextID]
@@ -1180,13 +1220,23 @@ func (e *BotEngine) executeFlowFrom(flowID, triggerType, companyID, conversation
 			break
 		}
 		current = &nextNode
-		time.Sleep(1 * time.Second)
+		pauseBeforeNode(*current)
 	}
 
 	// Mark execution as completed
 	e.db.Exec("UPDATE bot_executions SET status = 'completed', completed_at = NOW() WHERE id = $1", execID)
 	e.recordExecutionEvent(execID, "", "execution_finished", "completed", nil)
 	log.Printf("[BOT] Flow %s completed for conversation %s", flowID, conversationID)
+}
+
+// pauseBeforeNode spaces out consecutive messages. It never delays a
+// wait_response node: an answer that arrives before the execution is marked
+// as waiting has nothing to resume and is lost.
+func pauseBeforeNode(node BotNode) {
+	if getNodeType(node) == "wait_response" {
+		return
+	}
+	time.Sleep(1 * time.Second)
 }
 
 func (e *BotEngine) resumeWaitingExecution(companyID, conversationID, contactID, instanceName, phone, message string) bool {
@@ -1265,7 +1315,13 @@ func (e *BotEngine) resumeWaitingExecution(companyID, conversationID, contactID,
 	}
 
 	outgoingBySource := buildOutgoingEdges(edges)
-	nextID := chooseNextNodeIDForResponse(outgoingBySource[waitingNode.ID], message)
+	nextID, understood := chooseNextNodeIDForResponse(waitingNode, outgoingBySource[waitingNode.ID], message)
+	if !understood {
+		log.Printf("[BOT] Waiting node %s got response %q, which matches no option", waitingNode.ID, message)
+		instanceName = e.resolveConversationInstance(companyID, executionConversationID, instanceName)
+		e.repeatMenu(execID, waitingNode, companyID, executionConversationID, contactID, instanceName, phone)
+		return true
+	}
 	log.Printf("[BOT] Waiting node %s response %q selected next node %s", waitingNode.ID, message, nextID)
 	if nextID == "" {
 		e.db.Exec(`
@@ -1278,20 +1334,24 @@ func (e *BotEngine) resumeWaitingExecution(companyID, conversationID, contactID,
 		return true
 	}
 
-	_, err = e.db.Exec(`
+	claimed, err := e.db.Exec(`
 		UPDATE bot_executions
 		SET status = 'running',
 			context = jsonb_set(
 				jsonb_set(
-					jsonb_set(COALESCE(context, '{}'::jsonb), '{last_response}', to_jsonb($1::text), true),
+					jsonb_set(COALESCE(context, '{}'::jsonb) - 'invalid_answers' - 'invalid_answer_at', '{last_response}', to_jsonb($1::text), true),
 					'{waiting_node_id}', 'null'::jsonb, true
 				),
 				'{current_node_id}', to_jsonb($2::text), true
 			)
-		WHERE id = $3
-	`, message, nextID, execID)
+		WHERE id = $3 AND context ->> 'waiting_node_id' = $4 AND status IN ('waiting', 'running')
+	`, message, nextID, execID, waitingNodeID)
 	if err != nil {
 		log.Printf("[BOT] Failed to resume waiting execution %s: %v", execID, err)
+		return true
+	}
+	if affected, _ := claimed.RowsAffected(); affected == 0 {
+		// Two messages arrived together and the other one already answered.
 		return true
 	}
 
@@ -1300,6 +1360,7 @@ func (e *BotEngine) resumeWaitingExecution(companyID, conversationID, contactID,
 		FlowID: flowID, TriggerType: triggerType, CompanyID: companyID,
 		ConversationID: executionConversationID, ContactID: contactID, InstanceName: instanceName,
 		Phone: phone, TriggerMessage: message, Nodes: nodesJSON, Edges: edgesJSON, StartNodeID: nextID,
+		ExecutionID: execID,
 	})
 	return true
 }
@@ -1343,16 +1404,15 @@ func (e *BotEngine) recordExecutionEvent(execID, nodeID, eventType, status strin
 	}
 }
 
-func (e *BotEngine) executionNodeCompleted(execID, nodeID string) bool {
-	var completed bool
+// completedRuns counts how many times a node finished in this execution.
+func (e *BotEngine) completedRuns(execID, nodeID string) int {
+	var count int
 	_ = e.db.QueryRow(`
-		SELECT EXISTS(
-			SELECT 1 FROM bot_execution_events
-			WHERE execution_id = $1 AND node_id = $2
-			  AND event_type = 'node_finished' AND status = 'completed'
-		)
-	`, execID, nodeID).Scan(&completed)
-	return completed
+		SELECT COUNT(*) FROM bot_execution_events
+		WHERE execution_id = $1 AND node_id = $2
+		  AND event_type = 'node_finished' AND status = 'completed'
+	`, execID, nodeID).Scan(&count)
+	return count
 }
 
 func (e *BotEngine) markExecutionWaiting(execID, nodeID string) {
@@ -1470,6 +1530,7 @@ func (e *BotEngine) ResumeAfterExternalNode(companyID, conversationID, contactID
 		FlowID: flowID, TriggerType: triggerType, CompanyID: companyID,
 		ConversationID: conversationID, ContactID: contactID, InstanceName: instanceName,
 		Phone: phone, TriggerMessage: resultMessage, Nodes: nodesJSON, Edges: edgesJSON, StartNodeID: nextID,
+		ExecutionID: execID,
 	})
 }
 
@@ -1628,9 +1689,9 @@ func (e *BotEngine) evaluateCondition(node BotNode, companyID, conversationID, c
 			WHERE c.id = $1 AND c.company_id = $2
 		`, conversationID, companyID).Scan(&actual)
 	case "day_of_week":
-		actual = strings.ToLower(time.Now().Weekday().String())
+		actual = strings.ToLower(businessNow().Weekday().String())
 	case "hour":
-		actual = fmt.Sprintf("%02d", time.Now().Hour())
+		actual = fmt.Sprintf("%02d", businessNow().Hour())
 	case "custom_variable":
 		variableName, _ := config["variable_name"].(string)
 		if variableName != "" {
@@ -1760,25 +1821,13 @@ func (e *BotEngine) executeNode(node BotNode, companyID, conversationID, contact
 		return e.nodeAskQuestion(node, companyID, conversationID, instanceName, phone)
 	case "condition", "condition_business_hours", "condition_contact_field", "condition_tag":
 		return nil
-	case "delay", "wait_seconds", "wait_minutes", "wait_hours", "wait_response", "wait_business_hours":
-		if secs, ok := getNumber(config["seconds"]); ok {
-			node.Data["seconds"] = secs
-		}
-		if mins, ok := getNumber(config["minutes"]); ok {
-			node.Data["seconds"] = mins * 60
-		}
-		if mins, ok := getNumber(config["timeout_minutes"]); ok {
-			node.Data["seconds"] = mins * 60
-		}
-		if hrs, ok := getNumber(config["hours"]); ok {
-			node.Data["seconds"] = hrs * 3600
-		}
-		if nodeType == "wait_business_hours" {
-			startTime, _ := config["start_time"].(string)
-			endTime, _ := config["end_time"].(string)
-			node.Data["seconds"] = secondsUntilBusinessHours(startTime, endTime)
-		}
-		return e.nodeDelay(node)
+	case "wait_response":
+		return nil // The flow parks right after this node until the contact answers.
+	case "delay", "wait_seconds", "wait_minutes", "wait_hours", "wait_business_hours":
+		// Long delays never get here; runFlow schedules them instead.
+		delay, _ := nodeDelayDuration(node)
+		time.Sleep(delay)
+		return nil
 	case "add_tag", "action_add_tag":
 		tn, _ := config["tag_name"].(string)
 		if tn != "" {
@@ -2073,15 +2122,6 @@ func (e *BotEngine) nodeAskQuestion(node BotNode, companyID, conversationID, ins
 
 	// Save message
 	return e.saveBotMessage(companyID, conversationID, message, "text", "", externalID)
-}
-
-func (e *BotEngine) nodeDelay(node BotNode) error {
-	seconds, _ := node.Data["seconds"].(float64)
-	if seconds <= 0 {
-		seconds = 5
-	}
-	time.Sleep(time.Duration(seconds) * time.Second)
-	return nil
 }
 
 func (e *BotEngine) nodeAddTag(node BotNode, companyID, contactID string) error {

@@ -444,7 +444,7 @@ func TestChooseNextNodeIgnoresSenderSignature(t *testing.T) {
 		"*2*": "comercial",
 		"2":   "comercial",
 	} {
-		if got := chooseNextNodeIDForResponse(outgoing, response); got != want {
+		if got, _ := chooseNextNodeIDForResponse(BotNode{}, outgoing, response); got != want {
 			t.Errorf("response %q chose %q, want %q", response, got, want)
 		}
 	}

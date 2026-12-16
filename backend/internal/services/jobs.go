@@ -51,6 +51,7 @@ func (q *JobQueue) Enqueue(companyID, jobType, idempotencyKey string, payload in
 	if availableAt.IsZero() {
 		availableAt = time.Now()
 	}
+	// available_at has no time zone and is compared with the database NOW().
 	id := uuid.New().String()
 	err = q.db.QueryRow(`
 		INSERT INTO durable_jobs
@@ -65,7 +66,7 @@ func (q *JobQueue) Enqueue(companyID, jobType, idempotencyKey string, payload in
 			payload = EXCLUDED.payload,
 			updated_at = NOW()
 		RETURNING id
-	`, id, companyID, jobType, idempotencyKey, raw, availableAt).Scan(&id)
+	`, id, companyID, jobType, idempotencyKey, raw, availableAt.UTC()).Scan(&id)
 	return id, err
 }
 
@@ -183,6 +184,19 @@ func (q *JobQueue) processOne(ctx context.Context) error {
 		return q.failJob(id, jobType, payload, attempts+1, maxAttempts, err)
 	}
 	close(heartbeatDone)
+	if jobType == "automation.execute" {
+		// Flow continuations have a unique key each and carry the whole flow,
+		// so finished ones are dropped instead of piling up forever.
+		result, err := q.db.ExecContext(ctx, `
+			DELETE FROM durable_jobs WHERE id = $1 AND payload ->> 'execution_id' IS NOT NULL
+		`, id)
+		if err != nil {
+			return err
+		}
+		if deleted, _ := result.RowsAffected(); deleted > 0 {
+			return nil
+		}
+	}
 	_, err = q.db.ExecContext(ctx, `
 		UPDATE durable_jobs SET status = 'completed', completed_at = NOW(),
 			locked_at = NULL, locked_by = NULL, last_error = NULL, updated_at = NOW()

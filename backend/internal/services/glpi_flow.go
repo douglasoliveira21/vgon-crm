@@ -118,6 +118,11 @@ func (e *GLPIFlowEngine) HandleGLPIMessage(companyID, conversationID, contactID,
 		return false // No active GLPI flow
 	}
 
+	// The ticket description is free text and is kept exactly as written.
+	if state.Step != "ask_description" {
+		message = normalizeBotInput(message)
+	}
+
 	switch state.Step {
 	case "cnpj_lookup":
 		return e.handleCNPJLookup(companyID, conversationID, contactID, instanceName, phone, message, state)

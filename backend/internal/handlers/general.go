@@ -2890,7 +2890,7 @@ func GetWidgetMessages(svc *services.Container) fiber.Handler {
 		rows, err := svc.DB.Query(`
 			SELECT m.id, m.sender_type, COALESCE(m.content, ''), m.message_type, m.created_at,
 			       COALESCE(u.name, COALESCE(m.metadata->>'bot_name', '')),
-			       COALESCE(u.avatar_url, '')
+			       COALESCE(u.avatar_url, ''), COALESCE(m.media_url, '')
 			FROM messages m
 			LEFT JOIN users u ON m.sender_type = 'user' AND m.sender_id = u.id
 			WHERE m.conversation_id = $1 AND m.company_id = $2 AND m.is_private = false
@@ -2903,13 +2903,17 @@ func GetWidgetMessages(svc *services.Container) fiber.Handler {
 		defer rows.Close()
 		messages := []fiber.Map{}
 		for rows.Next() {
-			var id, senderType, content, msgType, senderName, senderAvatar string
+			var id, senderType, content, msgType, senderName, senderAvatar, mediaURL string
 			var createdAt time.Time
-			if err := rows.Scan(&id, &senderType, &content, &msgType, &createdAt, &senderName, &senderAvatar); err == nil {
+			if err := rows.Scan(&id, &senderType, &content, &msgType, &createdAt, &senderName, &senderAvatar, &mediaURL); err == nil {
+				if strings.HasPrefix(mediaURL, "/uploads/") {
+					mediaURL = signedMediaPath(id, companyID, svc.Config.JWTSecret, time.Now().Add(widgetMediaLinkTTL))
+				}
 				messages = append(messages, fiber.Map{
 					"id": id, "sender_type": senderType, "content": content,
 					"message_type": msgType, "created_at": createdAt,
 					"sender_name": senderName, "sender_avatar": senderAvatar,
+					"media_url": mediaURL,
 				})
 			}
 		}

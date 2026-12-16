@@ -205,6 +205,38 @@ function getDefaultFlowPriority(triggerType: string): number {
   return 20
 }
 
+const MENU_NODE_TYPES = ['ask_options', 'ask_text', 'ask_question', 'send_buttons', 'wait_response']
+
+const menuBranchNumber = (label: unknown) => {
+  const match = /^op[cç][aã]o\s*(\d+)/i.exec(String(label || '').trim())
+  return match ? Number(match[1]) : 0
+}
+
+// Numbers the outputs of blocks that branch on the contact's answer, so it is
+// visible which option each connection serves. The bot engine routes by these
+// labels; numbers already assigned never change, and a removed connection
+// frees its number for the next one.
+function numberMenuEdges(edges: Edge[], nodes: Node[]): Edge[] {
+  const menuIds = new Set(nodes.filter((n) => MENU_NODE_TYPES.includes(n.data?.nodeType)).map((n) => n.id))
+  const labels = new Map<string, string>()
+  menuIds.forEach((nodeId) => {
+    const outputs = edges.filter((e) => e.source === nodeId && !/timeout/i.test(String(e.label || '')))
+    if (outputs.length < 2) return
+    const used = new Set(outputs.map((e) => menuBranchNumber(e.label)).filter(Boolean))
+    // Same order the engine applies to older flows without numbers.
+    outputs
+      .filter((e) => !menuBranchNumber(e.label))
+      .sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
+      .forEach((edge) => {
+        let next = 1
+        while (used.has(next)) next++
+        used.add(next)
+        labels.set(edge.id, `Opção ${next}`)
+      })
+  })
+  return labels.size ? edges.map((e) => (labels.has(e.id) ? { ...e, label: labels.get(e.id) } : e)) : edges
+}
+
 export default function FlowEditorPage() {
   const params = useParams()
   const router = useRouter()
@@ -304,7 +336,7 @@ export default function FlowEditorPage() {
         parsedEdges = edgesData
       }
     }
-    setEdges(parsedEdges)
+    setEdges(numberMenuEdges(parsedEdges, parsedNodes))
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [flowData])
 
@@ -335,7 +367,7 @@ export default function FlowEditorPage() {
         markerEnd: { type: MarkerType.ArrowClosed },
         ...(label ? { label } : {}),
       } as Edge
-      return addEdge(edge, eds)
+      return numberMenuEdges(addEdge(edge, eds), nodes)
     })
   }, [setEdges, nodes])
 
@@ -1056,6 +1088,9 @@ function NodeConfigPanel({
             >
               + Adicionar opção
             </button>
+            <p className="mt-2 text-xs text-gray-400 dark:text-gray-500">
+              Ligue uma saída para cada opção. A linha mostra o número atendido (Opção 1, Opção 2...). Se a resposta não for uma das opções, o bot pergunta de novo.
+            </p>
           </div>
         )}
       </div>
@@ -1353,7 +1388,7 @@ function NodeConfigPanel({
               min={1} max={1440}
             />
             <p className="text-xs text-gray-400 mt-1">
-              Se não responder, segue pela saída "timeout"
+              O fluxo aguarda a resposta do cliente sem bloquear o atendimento. O tempo máximo ainda não encerra a espera.
             </p>
           </div>
         )}
