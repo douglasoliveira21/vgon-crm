@@ -19,11 +19,11 @@ func AuthLogin(svc *services.Container) fiber.Handler {
 	return func(c *fiber.Ctx) error {
 		var req services.LoginRequest
 		if err := c.BodyParser(&req); err != nil {
-			return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "Invalid request body"})
+			return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "Dados inválidos"})
 		}
 
 		if req.Email == "" || req.Password == "" {
-			return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "Email and password are required"})
+			return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "Informe o e-mail e a senha"})
 		}
 
 		// Verified before touching credentials so a bot can't probe passwords
@@ -156,15 +156,15 @@ func AuthRegister(svc *services.Container) fiber.Handler {
 	return func(c *fiber.Ctx) error {
 		var req services.RegisterRequest
 		if err := c.BodyParser(&req); err != nil {
-			return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "Invalid request body"})
+			return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "Dados inválidos"})
 		}
 
 		if req.Email == "" || req.Password == "" || req.Name == "" || req.CompanyName == "" {
-			return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "All fields are required"})
+			return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "Preencha todos os campos"})
 		}
 
 		if len(req.Password) < 8 {
-			return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "Password must be at least 8 characters"})
+			return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "A senha precisa ter pelo menos 8 caracteres"})
 		}
 
 		// Signup creates a whole tenant whose owner is an admin, so leaving
@@ -205,7 +205,7 @@ func AuthRefresh(svc *services.Container) fiber.Handler {
 			body.RefreshToken = c.Cookies("crm_refresh")
 		}
 		if body.RefreshToken == "" {
-			return c.Status(fiber.StatusUnauthorized).JSON(fiber.Map{"error": "Refresh session required"})
+			return c.Status(fiber.StatusUnauthorized).JSON(fiber.Map{"error": "Sessão expirada. Entre novamente."})
 		}
 
 		resp, err := svc.Auth.RefreshToken(body.RefreshToken)
@@ -349,16 +349,17 @@ func AuthForgotPassword(svc *services.Container) fiber.Handler {
 	return func(c *fiber.Ctx) error {
 		var req services.ForgotPasswordRequest
 		if err := c.BodyParser(&req); err != nil {
-			return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "Invalid request body"})
+			return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "Dados inválidos"})
 		}
 
 		req.Email = strings.TrimSpace(req.Email)
 		if req.Email == "" {
-			return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "Email is required"})
+			return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "Informe o e-mail"})
 		}
 
 		if err := svc.Auth.RequestPasswordReset(&req); err != nil {
-			return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": err.Error()})
+			log.Printf("[AUTH] password reset failed: %v", err)
+			return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "Não foi possível enviar o e-mail de recuperação. Tente novamente mais tarde."})
 		}
 
 		return c.JSON(fiber.Map{
@@ -371,7 +372,7 @@ func AuthResetPassword(svc *services.Container) fiber.Handler {
 	return func(c *fiber.Ctx) error {
 		var req services.ResetPasswordRequest
 		if err := c.BodyParser(&req); err != nil {
-			return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "Invalid request body"})
+			return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "Dados inválidos"})
 		}
 
 		if err := svc.Auth.ResetPassword(&req); err != nil {
@@ -387,7 +388,7 @@ func GetCurrentUser(svc *services.Container) fiber.Handler {
 		userID := c.Locals("user_id").(string)
 		user, err := svc.Auth.GetUserByID(userID)
 		if err != nil {
-			return c.Status(fiber.StatusNotFound).JSON(fiber.Map{"error": "User not found"})
+			return c.Status(fiber.StatusNotFound).JSON(fiber.Map{"error": "Usuário não encontrado"})
 		}
 		return c.JSON(user)
 	}
@@ -403,12 +404,12 @@ func UpdateCurrentUser(svc *services.Container) fiber.Handler {
 			Phone string `json:"phone"`
 		}
 		if err := c.BodyParser(&body); err != nil {
-			return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "Invalid request body"})
+			return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "Dados inválidos"})
 		}
 		body.Name = strings.TrimSpace(body.Name)
 		body.Phone = strings.TrimSpace(body.Phone)
 		if body.Name == "" {
-			return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "Name is required"})
+			return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "Informe o nome"})
 		}
 
 		_, err := svc.DB.Exec(`
@@ -421,7 +422,7 @@ func UpdateCurrentUser(svc *services.Container) fiber.Handler {
 
 		user, err := svc.Auth.GetUserByID(userID)
 		if err != nil {
-			return c.Status(fiber.StatusNotFound).JSON(fiber.Map{"error": "User not found"})
+			return c.Status(fiber.StatusNotFound).JSON(fiber.Map{"error": "Usuário não encontrado"})
 		}
 		return c.JSON(user)
 	}
@@ -436,7 +437,7 @@ func UpdateCurrentUserSettings(svc *services.Container) fiber.Handler {
 			SpellcheckEnabled *bool `json:"spellcheck_enabled"`
 		}
 		if err := c.BodyParser(&body); err != nil {
-			return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "Invalid request body"})
+			return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "Dados inválidos"})
 		}
 		if body.SpellcheckEnabled == nil {
 			return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "spellcheck_enabled is required"})
@@ -452,7 +453,7 @@ func UpdateCurrentUserSettings(svc *services.Container) fiber.Handler {
 
 		user, err := svc.Auth.GetUserByID(userID)
 		if err != nil {
-			return c.Status(fiber.StatusNotFound).JSON(fiber.Map{"error": "User not found"})
+			return c.Status(fiber.StatusNotFound).JSON(fiber.Map{"error": "Usuário não encontrado"})
 		}
 		return c.JSON(user)
 	}
@@ -467,7 +468,7 @@ func UpdateCurrentUserStatus(svc *services.Container) fiber.Handler {
 			Status string `json:"status"`
 		}
 		if err := c.BodyParser(&body); err != nil {
-			return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "Invalid request body"})
+			return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "Dados inválidos"})
 		}
 
 		status := strings.ToLower(strings.TrimSpace(body.Status))
@@ -487,7 +488,7 @@ func UpdateCurrentUserStatus(svc *services.Container) fiber.Handler {
 
 		user, err := svc.Auth.GetUserByID(userID)
 		if err != nil {
-			return c.Status(fiber.StatusNotFound).JSON(fiber.Map{"error": "User not found"})
+			return c.Status(fiber.StatusNotFound).JSON(fiber.Map{"error": "Usuário não encontrado"})
 		}
 		return c.JSON(user)
 	}
@@ -500,26 +501,26 @@ func UploadCurrentUserAvatar(svc *services.Container) fiber.Handler {
 
 		file, err := c.FormFile("avatar")
 		if err != nil {
-			return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "Avatar file is required"})
+			return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "Selecione uma foto"})
 		}
 		if file.Size > 3*1024*1024 {
-			return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "Avatar must be up to 3MB"})
+			return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "A foto deve ter no máximo 3 MB"})
 		}
 
 		ext := strings.ToLower(filepath.Ext(file.Filename))
 		if ext != ".jpg" && ext != ".jpeg" && ext != ".png" && ext != ".webp" {
-			return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "Only JPG, PNG or WEBP images are allowed"})
+			return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "Envie uma imagem JPG, PNG ou WEBP"})
 		}
 
 		dir := "/app/uploads/avatars"
 		if err := os.MkdirAll(dir, 0755); err != nil {
-			return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "Failed to create upload directory"})
+			return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "Não foi possível salvar a foto"})
 		}
 
 		filename := fmt.Sprintf("%s-%d%s", userID, time.Now().UnixNano(), ext)
 		dst := filepath.Join(dir, filename)
 		if err := c.SaveFile(file, dst); err != nil {
-			return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "Failed to save avatar"})
+			return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "Não foi possível salvar a foto"})
 		}
 
 		avatarURL := "/uploads/avatars/" + filename
@@ -533,7 +534,7 @@ func UploadCurrentUserAvatar(svc *services.Container) fiber.Handler {
 
 		user, err := svc.Auth.GetUserByID(userID)
 		if err != nil {
-			return c.Status(fiber.StatusNotFound).JSON(fiber.Map{"error": "User not found"})
+			return c.Status(fiber.StatusNotFound).JSON(fiber.Map{"error": "Usuário não encontrado"})
 		}
 		return c.JSON(user)
 	}
@@ -549,13 +550,13 @@ func UpdateCurrentUserPassword(svc *services.Container) fiber.Handler {
 			NewPassword     string `json:"new_password"`
 		}
 		if err := c.BodyParser(&body); err != nil {
-			return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "Invalid request body"})
+			return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "Dados inválidos"})
 		}
 		if body.CurrentPassword == "" || body.NewPassword == "" {
-			return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "Current and new password are required"})
+			return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "Informe a senha atual e a nova senha"})
 		}
 		if len(body.NewPassword) < 8 {
-			return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "New password must be at least 8 characters"})
+			return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "A nova senha precisa ter pelo menos 8 caracteres"})
 		}
 
 		var passwordHash string
@@ -563,15 +564,15 @@ func UpdateCurrentUserPassword(svc *services.Container) fiber.Handler {
 			SELECT password_hash FROM users WHERE id = $1 AND company_id = $2
 		`, userID, companyID).Scan(&passwordHash)
 		if err != nil {
-			return c.Status(fiber.StatusNotFound).JSON(fiber.Map{"error": "User not found"})
+			return c.Status(fiber.StatusNotFound).JSON(fiber.Map{"error": "Usuário não encontrado"})
 		}
 		if err := bcrypt.CompareHashAndPassword([]byte(passwordHash), []byte(body.CurrentPassword)); err != nil {
-			return c.Status(fiber.StatusUnauthorized).JSON(fiber.Map{"error": "Current password is incorrect"})
+			return c.Status(fiber.StatusUnauthorized).JSON(fiber.Map{"error": "A senha atual está incorreta"})
 		}
 
 		newHash, err := bcrypt.GenerateFromPassword([]byte(body.NewPassword), bcrypt.DefaultCost)
 		if err != nil {
-			return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "Failed to hash password"})
+			return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "Não foi possível salvar a nova senha"})
 		}
 
 		_, err = svc.DB.Exec(`

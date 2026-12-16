@@ -130,7 +130,9 @@ func main() {
 	app := fiber.New(fiber.Config{
 		BodyLimit:    50 * 1024 * 1024, // 50MB
 		ServerHeader: "EvoCRM Pro",
+		ProxyHeader:  middleware.ClientIPHeader,
 	})
+	app.Use(middleware.ClientIP())
 
 	// Global middleware
 	app.Use(recover.New())

@@ -342,6 +342,15 @@ func normalizeTriggerType(triggerType string) string {
 	}
 }
 
+// FlowNodeWaits tells whether a stored block pauses the flow until the customer
+// answers, so a path returning to it is not an endless loop.
+func FlowNodeWaits(raw map[string]interface{}) bool {
+	var node BotNode
+	node.Type, _ = raw["type"].(string)
+	node.Data, _ = raw["data"].(map[string]interface{})
+	return nodeWaitsForResponse(node) || nodeWaitsForExternalCompletion(node)
+}
+
 func nodeWaitsForResponse(node BotNode) bool {
 	switch getNodeType(node) {
 	case "ask_question", "ask_text", "ask_options", "ask_email", "ask_phone", "buttons", "send_buttons", "send_list", "list_options", "wait_response":

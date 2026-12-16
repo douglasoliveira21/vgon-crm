@@ -4,7 +4,7 @@ import { useEffect, useState } from 'react'
 import api from '@/lib/api'
 import { useQuery } from '@tanstack/react-query'
 import toast from 'react-hot-toast'
-import { Plus, Globe, Code, Eye } from 'lucide-react'
+import { Plus, Code } from 'lucide-react'
 import { ChannelIcon } from '@/components/channel-icon'
 
 export default function WidgetPage() {
@@ -12,6 +12,8 @@ export default function WidgetPage() {
   const [previewColor, setPreviewColor] = useState('#3B82F6')
   const [position, setPosition] = useState('bottom-right')
   const [saving, setSaving] = useState(false)
+  const [selectedId, setSelectedId] = useState('')
+  const [name, setName] = useState('Chat do site')
   const [previewMessage, setPreviewMessage] = useState('Olá! Como podemos ajudar?')
 
   const { data: widgets = [], refetch: fetchWidgets } = useQuery({
@@ -21,10 +23,11 @@ export default function WidgetPage() {
       return (response.data.widgets || []) as any[]
     },
   })
-  const activeWidget = widgets[0]
+  const activeWidget = widgets.find((widget) => widget.id === selectedId) || widgets[0]
 
   useEffect(() => {
     if (!activeWidget) return
+    setName(activeWidget.name || 'Chat do site')
     setPreviewColor(activeWidget.primary_color || '#3B82F6')
     setPreviewMessage(activeWidget.greeting_message || 'Olá! Como podemos ajudar?')
     setPosition(activeWidget.position || 'bottom-right')
@@ -37,14 +40,15 @@ export default function WidgetPage() {
   const createWidget = async () => {
     setSaving(true)
     try {
-      await api.post('/widgets', {
-        name: 'Chat do site',
+      const response = await api.post('/widgets', {
+        name: activeWidget ? `Chat do site ${widgets.length + 1}` : name.trim() || 'Chat do site',
         primary_color: previewColor,
         greeting_message: previewMessage,
         position,
       })
       toast.success('Widget criado')
       await fetchWidgets()
+      setSelectedId(response.data.id)
     } catch (error: any) {
       toast.error(error.response?.data?.error || 'Erro ao criar widget')
     } finally {
@@ -60,7 +64,7 @@ export default function WidgetPage() {
     setSaving(true)
     try {
       await api.put(`/widgets/${activeWidget.id}`, {
-        name: activeWidget.name || 'Chat do site',
+        name: name.trim() || 'Chat do site',
         primary_color: previewColor,
         greeting_message: previewMessage,
         position,
@@ -94,6 +98,18 @@ export default function WidgetPage() {
           <h3 className="text-lg font-semibold text-gray-900 mb-4">Personalização</h3>
 
           <div className="space-y-4">
+            {widgets.length > 1 && (
+              <div>
+                <label htmlFor="widget-select" className="block text-sm font-medium text-gray-700 mb-1">Chat que você está editando</label>
+                <select id="widget-select" value={activeWidget?.id || ''} onChange={(e) => setSelectedId(e.target.value)} className="input">
+                  {widgets.map((widget) => <option key={widget.id} value={widget.id}>{widget.name}</option>)}
+                </select>
+              </div>
+            )}
+            <div>
+              <label htmlFor="widget-name" className="block text-sm font-medium text-gray-700 mb-1">Nome (aparece no topo do chat)</label>
+              <input id="widget-name" className="input" maxLength={255} value={name} onChange={(e) => setName(e.target.value)} />
+            </div>
             <div>
               <label className="block text-sm font-medium text-gray-700 mb-1">Cor principal</label>
               <div className="flex items-center gap-3">
@@ -129,16 +145,6 @@ export default function WidgetPage() {
                 <option value="bottom-left">Inferior esquerdo</option>
               </select>
             </div>
-
-            <div>
-              <label className="block text-sm font-medium text-gray-700 mb-1">Canais exibidos</label>
-              <div className="space-y-2">
-                <label className="flex items-center gap-2">
-                  <input type="checkbox" defaultChecked className="rounded border-gray-300" />
-                  <span className="text-sm text-gray-600">WhatsApp</span>
-                </label>
-              </div>
-            </div>
           </div>
 
           <button onClick={saveWidget} disabled={saving} className="btn-primary mt-6 w-full">
@@ -159,17 +165,14 @@ export default function WidgetPage() {
             </div>
 
             {/* Widget bubble */}
-            <div className="absolute bottom-6 right-6">
+            <div className={`absolute bottom-6 flex flex-col ${position === 'bottom-left' ? 'left-6 items-start' : 'right-6 items-end'}`}>
               {showPreview && (
                 <div className="bg-white rounded-2xl shadow-lg border border-gray-200 w-72 mb-3 overflow-hidden">
                   <div className="p-4" style={{ backgroundColor: previewColor }}>
-                    <p className="text-white text-sm font-medium">{previewMessage}</p>
+                    <p className="text-white text-sm font-medium">{name || 'Chat do site'}</p>
                   </div>
                   <div className="p-4">
-                    <div className="flex items-center gap-3 p-3 bg-green-50 rounded-lg cursor-pointer hover:bg-green-100 transition-colors">
-                      <ChannelIcon type="whatsapp" size={20} />
-                      <span className="text-sm font-medium text-green-700">Falar pelo WhatsApp</span>
-                    </div>
+                    <p className="whitespace-pre-wrap rounded-lg bg-gray-100 p-3 text-sm text-gray-900">{previewMessage}</p>
                   </div>
                 </div>
               )}

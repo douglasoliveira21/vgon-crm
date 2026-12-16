@@ -82,13 +82,13 @@ func (s *AuthService) Login(req *LoginRequest) (*AuthResponse, error) {
 
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
-			return nil, fmt.Errorf("invalid credentials")
+			return nil, fmt.Errorf("E-mail ou senha incorretos")
 		}
 		return nil, fmt.Errorf("database error: %w", err)
 	}
 
 	if err := bcrypt.CompareHashAndPassword([]byte(user.PasswordHash), []byte(req.Password)); err != nil {
-		return nil, fmt.Errorf("invalid credentials")
+		return nil, fmt.Errorf("E-mail ou senha incorretos")
 	}
 	if user.TwoFactorEnabled {
 		secret := DecryptSecret(twoFactorSecret.String, s.cfg.JWTSecret)
@@ -139,7 +139,7 @@ func (s *AuthService) Register(req *RegisterRequest) (*AuthResponse, error) {
 		return nil, fmt.Errorf("database error: %w", err)
 	}
 	if exists {
-		return nil, fmt.Errorf("email already registered")
+		return nil, fmt.Errorf("Este e-mail já está cadastrado")
 	}
 
 	// Hash password
@@ -345,10 +345,10 @@ func (s *AuthService) ResetPassword(req *ResetPasswordRequest) error {
 		password = req.Password
 	}
 	if token == "" || password == "" {
-		return fmt.Errorf("token and password are required")
+		return fmt.Errorf("Link de recuperação ou senha não informados")
 	}
 	if len(password) < 8 {
-		return fmt.Errorf("password must be at least 8 characters")
+		return fmt.Errorf("A senha precisa ter pelo menos 8 caracteres")
 	}
 
 	tokenHash := hashPasswordResetToken(token)
@@ -371,7 +371,7 @@ func (s *AuthService) ResetPassword(req *ResetPasswordRequest) error {
 		LIMIT 1
 	`, tokenHash).Scan(&tokenID, &userID)
 	if errors.Is(err, sql.ErrNoRows) {
-		return fmt.Errorf("invalid or expired reset token")
+		return fmt.Errorf("O link de recuperação é inválido ou expirou")
 	}
 	if err != nil {
 		return fmt.Errorf("database error: %w", err)

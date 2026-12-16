@@ -394,19 +394,22 @@ func RateLimiter(rdb *redis.Client, maxRequests int, window time.Duration) fiber
 			return c.Next()
 		}
 
-		// Never trust forwarding headers supplied by the client. The service is
-		// directly reachable in the supplied deployment, so accepting those
-		// values lets an attacker choose a fresh rate-limit bucket per request.
+		// Resolved by the ClientIP middleware, which ignores forwarding headers
+		// the visitor could have made up to get a fresh bucket per request.
 		ip := c.IP()
 
 		// Stricter rate limit for auth endpoints (brute-force protection)
 		limit := maxRequests
 		dur := window
 		if strings.HasPrefix(path, "/api/auth/login") || strings.HasPrefix(path, "/api/auth/register") {
+			limit = 10
+			dur = time.Minute
+		} else if strings.HasPrefix(path, "/api/auth/forgot-password") || strings.HasPrefix(path, "/api/auth/reset-password") {
 			limit = 5
 			dur = time.Minute
 		} else if strings.HasPrefix(path, "/api/auth/") {
-			limit = 10
+			// Session renewal: a whole office can share one address.
+			limit = 120
 			dur = time.Minute
 		}
 
@@ -425,7 +428,7 @@ func RateLimiter(rdb *redis.Client, maxRequests int, window time.Duration) fiber
 		if count > int64(limit) {
 			c.Set("Retry-After", fmt.Sprintf("%.0f", dur.Seconds()))
 			return c.Status(fiber.StatusTooManyRequests).JSON(fiber.Map{
-				"error": "Rate limit exceeded",
+				"error": "Muitas tentativas em pouco tempo. Aguarde um minuto e tente de novo.",
 			})
 		}
 

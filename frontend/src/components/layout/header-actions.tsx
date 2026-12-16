@@ -29,11 +29,15 @@ function EventDate({ value, label }: { value?: string; label: string }) {
 export default function HeaderActions() {
   const [panel, setPanel] = useState<'notifications' | 'help' | null>(null)
   const [reading, setReading] = useState<string | null>(null)
+  const [composing, setComposing] = useState(false)
+  const [draft, setDraft] = useState({ title: '', content: '' })
+  const [publishing, setPublishing] = useState(false)
   const containerRef = useRef<HTMLDivElement>(null)
   const bellRef = useRef<HTMLButtonElement>(null)
   const helpRef = useRef<HTMLButtonElement>(null)
   const pathname = usePathname()
   const user = useAuthStore((state) => state.user)
+  const canPublish = user?.role_slug === 'admin' || user?.role_slug === 'super-admin'
   const queryClient = useQueryClient()
   const key = ['header-notifications', user?.company_id, user?.id]
   const { data, isLoading, isError, isFetching, refetch } = useQuery({
@@ -88,6 +92,29 @@ export default function HeaderActions() {
     }
   }, [queryClient])
 
+  const publish = async (event: React.FormEvent) => {
+    event.preventDefault()
+    if (!draft.title.trim() || !draft.content.trim()) { toast.error('Informe o título e a mensagem'); return }
+    setPublishing(true)
+    try {
+      await api.post('/announcements', draft)
+      toast.success('Comunicado publicado para a equipe')
+      setDraft({ title: '', content: '' })
+      setComposing(false)
+      await queryClient.invalidateQueries({ queryKey: key })
+    } catch (error: any) { toast.error(error.response?.data?.error || 'Não foi possível publicar o comunicado') }
+    finally { setPublishing(false) }
+  }
+
+  const removeAnnouncement = async (id: string) => {
+    if (!confirm('Excluir este comunicado para toda a equipe?')) return
+    try {
+      await api.delete(`/announcements/${id}`)
+      toast.success('Comunicado excluído')
+      await queryClient.invalidateQueries({ queryKey: key })
+    } catch (error: any) { toast.error(error.response?.data?.error || 'Não foi possível excluir o comunicado') }
+  }
+
   const markRead = async (id: string) => {
     setReading(id)
     try {
@@ -111,6 +138,12 @@ export default function HeaderActions() {
         </div>
         {panel === 'notifications' ? <>
           <button type="button" disabled={isFetching} onClick={() => refetch()} className="mb-3 flex items-center gap-2 text-xs text-primary-600 disabled:opacity-50"><RefreshCw size={13} className={isFetching ? 'animate-spin' : ''} />Atualizar notificações</button>
+          {canPublish && !composing && <button type="button" onClick={() => setComposing(true)} className="mb-3 text-xs font-medium text-primary-600">+ Novo comunicado</button>}
+          {canPublish && composing && <form onSubmit={publish} className="mb-4 space-y-2 rounded-xl border border-gray-200 p-3 dark:border-gray-700">
+            <input aria-label="Título do comunicado" className="input" maxLength={500} placeholder="Título" value={draft.title} onChange={(event) => setDraft({ ...draft, title: event.target.value })} />
+            <textarea aria-label="Mensagem do comunicado" className="input resize-none" rows={3} placeholder="Mensagem para toda a equipe" value={draft.content} onChange={(event) => setDraft({ ...draft, content: event.target.value })} />
+            <div className="flex gap-2"><button type="button" onClick={() => setComposing(false)} className="btn-secondary flex-1 text-xs">Cancelar</button><button type="submit" disabled={publishing} className="btn-primary flex-1 text-xs">{publishing ? 'Publicando...' : 'Publicar'}</button></div>
+          </form>}
           {isLoading && <p className="py-5 text-sm text-gray-500">Carregando notificações...</p>}
           {isError && <p role="alert" className="py-3 text-sm text-red-600">Não foi possível carregar. Clique em atualizar para tentar novamente.</p>}
           {!isLoading && !isError && count === 0 && <p className="py-5 text-sm text-gray-500">Tudo em dia! Nenhuma mensagem ou comunicado pendente nas conversas recentes.</p>}
@@ -118,6 +151,7 @@ export default function HeaderActions() {
             {conversations.map((item) => <Link key={item.id} href={`/conversations?conversation=${encodeURIComponent(item.id)}`} onClick={() => setPanel(null)} className="block rounded-xl border border-gray-200 p-3 hover:bg-gray-50 dark:border-gray-700 dark:hover:bg-gray-800"><div className="flex items-center gap-2 text-sm font-semibold"><MessageSquare size={14} />{item.contact_name || 'Conversa'}<span className="ml-auto text-xs text-primary-600">{item.unread_count} não lida(s)</span></div><p className="mt-1 truncate text-xs text-gray-500">{item.last_message_preview || 'Abrir conversa'}</p><EventDate value={item.last_message_at} label="Última mensagem" /></Link>)}
             {unreadAnnouncements.map((item) => <div key={item.id} className="rounded-xl border border-gray-200 p-3 dark:border-gray-700"><p className="text-sm font-semibold">{item.title}</p><p className="mt-1 whitespace-pre-wrap text-xs text-gray-600 dark:text-gray-400">{item.content}</p><EventDate value={item.published_at} label="Publicado em" /><button type="button" disabled={reading !== null} onClick={() => markRead(item.id)} className="mt-2 text-xs font-medium text-primary-600 disabled:opacity-50">{reading === item.id ? 'Salvando...' : 'Marcar como lido'}</button></div>)}
           </div>
+          {canPublish && (data?.announcements.length || 0) > 0 && <details className="mt-4 rounded-xl border border-gray-200 p-3 text-sm dark:border-gray-700"><summary className="cursor-pointer font-medium">Comunicados publicados</summary>{data?.announcements.map((item) => <div key={item.id} className="mt-2 flex items-center gap-2 text-xs"><span className="min-w-0 flex-1 truncate">{item.title}</span><button type="button" onClick={() => removeAnnouncement(item.id)} className="font-medium text-red-600">Excluir</button></div>)}</details>}
           <Link href="/conversations?view=all" onClick={() => setPanel(null)} className="mt-4 block text-sm font-medium text-primary-600">Ver todas as conversas</Link>
         </> : <div className="space-y-4 text-sm">
           <p className="text-gray-600 dark:text-gray-400">Atalhos e orientações para o atendimento no VGON.</p>

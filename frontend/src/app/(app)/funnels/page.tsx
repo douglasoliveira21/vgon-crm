@@ -57,7 +57,7 @@ export default function FunnelsPage() {
   })
 
   useEffect(() => {
-    if (funnels.length > 0 && !selectedFunnelId) {
+    if (funnels.length > 0 && !funnels.some((funnel) => funnel.id === selectedFunnelId)) {
       setSelectedFunnelId(funnels[0].id)
     }
   }, [funnels, selectedFunnelId])
@@ -133,9 +133,6 @@ export default function FunnelsPage() {
     if (!confirm('Remover este funil e todas as oportunidades?')) return
     try {
       await api.delete(`/funnels/${funnelId}`)
-      if (selectedFunnelId === funnelId) {
-        setSelectedFunnelId('')
-      }
       toast.success('Funil removido')
       fetchFunnels()
     } catch {

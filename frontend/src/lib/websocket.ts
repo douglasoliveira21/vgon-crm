@@ -9,6 +9,7 @@ class WebSocketService {
   private intentionalClose = false
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null
   private reconnectPausedUntil = 0
+  private listeningOnline = false
 
   connect() {
     if (Date.now() < this.reconnectPausedUntil) {
@@ -17,6 +18,21 @@ class WebSocketService {
 
     if (this.ws && (this.ws.readyState === WebSocket.OPEN || this.ws.readyState === WebSocket.CONNECTING)) {
       return
+    }
+
+    // When the network returns, reconnect right away instead of waiting for
+    // the next attempt. `ws` is null after a logout, so that stays closed.
+    if (!this.listeningOnline) {
+      this.listeningOnline = true
+      window.addEventListener('online', () => {
+        if (!this.ws) return
+        if (this.reconnectTimer) {
+          clearTimeout(this.reconnectTimer)
+          this.reconnectTimer = null
+        }
+        this.reconnectAttempts = 0
+        this.connect()
+      })
     }
 
     if (this.ws) {
@@ -60,7 +76,6 @@ class WebSocketService {
 
   private attemptReconnect() {
     if (Date.now() < this.reconnectPausedUntil) return
-    if (typeof navigator !== 'undefined' && !navigator.onLine) return
     if (this.reconnectTimer) return
     if (this.reconnectAttempts < this.maxReconnectAttempts) {
       this.reconnectAttempts++

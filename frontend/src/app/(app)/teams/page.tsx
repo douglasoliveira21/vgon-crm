@@ -104,10 +104,10 @@ export default function TeamsPage() {
   const addMember = async (teamId: string, userId: string, isSupervisor: boolean = false) => {
     try {
       await api.post(`/teams/${teamId}/members`, { user_id: userId, is_supervisor: isSupervisor })
-      toast.success('Membro adicionado')
+      toast.success(isSupervisor ? 'Definido como supervisor' : 'Definido como membro')
       fetchTeams()
-    } catch {
-      toast.error('Erro ao adicionar membro')
+    } catch (error: any) {
+      toast.error(error.response?.data?.error || 'Erro ao adicionar membro')
     }
   }
 
@@ -359,26 +359,32 @@ function MembersModal({
   teamName: string
   users: UserItem[]
   onClose: () => void
-  onAddMember: (teamId: string, userId: string, isSupervisor: boolean) => void
-  onRemoveMember: (teamId: string, userId: string) => void
+  onAddMember: (teamId: string, userId: string, isSupervisor: boolean) => Promise<void>
+  onRemoveMember: (teamId: string, userId: string) => Promise<void>
 	canSetSupervisor: boolean
 }) {
-  const [teamMembers, setTeamMembers] = useState<any[]>([])
-  const [loading, setLoading] = useState(true)
+  const [busy, setBusy] = useState(false)
+  const { data: members = [], isLoading, isError, refetch } = useQuery({
+    queryKey: ['team-members', teamId],
+    queryFn: async () => {
+      const response = await api.get(`/teams/${teamId}/members`)
+      return (response.data.members || []) as Array<{ user_id: string; name: string; is_supervisor: boolean }>
+    },
+    staleTime: 0,
+  })
 
-  useEffect(() => {
-    fetchMembers()
-  }, [])
-
-  const fetchMembers = async () => {
-    try {
-      // For now, use users list and mark those in team
-      // TODO: Add dedicated endpoint for team members
-      setLoading(false)
-    } catch {
-      setLoading(false)
-    }
+  const change = async (action: () => Promise<void>) => {
+    setBusy(true)
+    await action()
+    await refetch()
+    setBusy(false)
   }
+
+  // Deactivated people are not in the users list but may still be members.
+  const people: Array<{ id: string; name: string; user?: UserItem }> = [
+    ...members.map((member) => ({ id: member.user_id, name: member.name, user: users.find((item) => item.id === member.user_id) })),
+    ...users.filter((item) => !members.some((member) => member.user_id === item.id)).map((item) => ({ id: item.id, name: item.name, user: item })),
+  ]
 
   return (
     <div className="fixed inset-0 bg-black/50 flex items-center justify-center z-50 p-4">
@@ -393,40 +399,55 @@ function MembersModal({
           </button>
         </div>
 
-		<p className="text-xs text-gray-400 mb-4">{canSetSupervisor ? 'Adicione membros ou defina outro supervisor.' : 'Adicione atendentes ao seu time.'}</p>
+		<p className="text-xs text-gray-400 mb-4">{canSetSupervisor ? 'Adicione ou remova membros e defina supervisores.' : 'Adicione atendentes ao seu time.'}</p>
 
-        <div className="space-y-2">
-          {users.map((user) => (
-            <div key={user.id} className="flex items-center justify-between p-3 bg-gray-50 rounded-lg">
+        {isLoading && <p className="py-4 text-center text-sm text-gray-500">Carregando membros...</p>}
+        {isError && <p role="alert" className="py-4 text-center text-sm text-red-600">Não foi possível carregar os membros.</p>}
+        {!isLoading && !isError && <div className="space-y-2">
+          {people.map(({ id, name, user }) => {
+            const member = members.find((item) => item.user_id === id)
+            return (
+            <div key={id} className="flex items-center justify-between p-3 bg-gray-50 rounded-lg">
               <div className="flex items-center gap-3">
                 <div className="w-8 h-8 bg-primary-100 rounded-full flex items-center justify-center">
-                  <span className="text-primary-700 text-xs font-medium">{user.name.charAt(0)}</span>
+                  <span className="text-primary-700 text-xs font-medium">{name.charAt(0)}</span>
                 </div>
                 <div>
-                  <p className="text-sm font-medium text-gray-900">{user.name}</p>
-                  <p className="text-xs text-gray-400">{user.role_name || user.email}</p>
+                  <p className="text-sm font-medium text-gray-900">{name}</p>
+                  <p className="text-xs text-gray-400">{user ? user.role_name || user.email : 'Usuário inativo'}</p>
+                  {member && <p className="text-xs font-medium text-green-700">{member.is_supervisor ? '⭐ Supervisor do time' : '✓ Membro do time'}</p>}
                 </div>
-                <span title={presenceMeta[presenceOf(user)].label} className={`h-2 w-2 rounded-full ${presenceMeta[presenceOf(user)].dot}`} />
+                {user && <span title={presenceMeta[presenceOf(user)].label} className={`h-2 w-2 rounded-full ${presenceMeta[presenceOf(user)].dot}`} />}
               </div>
-              <div className="flex gap-1">
-				<button
-                  onClick={() => onAddMember(teamId, user.id, false)}
+              <div className="flex flex-wrap justify-end gap-1">
+				{(!member || (member.is_supervisor && canSetSupervisor)) && <button
+                  disabled={busy}
+                  onClick={() => change(() => onAddMember(teamId, id, false))}
                   className="px-2 py-1 text-xs bg-primary-100 text-primary-700 rounded hover:bg-primary-200"
-                  title="Adicionar como membro"
+                  title={member ? 'Deixar de ser supervisor' : 'Adicionar como membro'}
                 >
-                  + Membro
-				</button>
-				{canSetSupervisor && <button
-                  onClick={() => onAddMember(teamId, user.id, true)}
+                  {member ? 'Tornar membro' : '+ Membro'}
+				</button>}
+				{canSetSupervisor && !member?.is_supervisor && <button
+                  disabled={busy}
+                  onClick={() => change(() => onAddMember(teamId, id, true))}
                   className="px-2 py-1 text-xs bg-yellow-100 text-yellow-700 rounded hover:bg-yellow-200"
-                  title="Adicionar como supervisor"
+                  title="Definir como supervisor"
                 >
                   ⭐ Supervisor
 				</button>}
+				{canSetSupervisor && member && <button
+                  disabled={busy}
+                  onClick={() => { if (confirm(`Remover ${name} deste time?`)) change(() => onRemoveMember(teamId, id)) }}
+                  className="px-2 py-1 text-xs bg-red-100 text-red-700 rounded hover:bg-red-200"
+                >
+                  Remover
+				</button>}
               </div>
             </div>
-          ))}
-        </div>
+            )
+          })}
+        </div>}
 
         <div className="mt-4">
           <button onClick={onClose} className="btn-secondary w-full">Fechar</button>

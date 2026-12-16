@@ -210,6 +210,34 @@ func AddTeamMember(svc *services.Container) fiber.Handler {
 	}
 }
 
+func GetTeamMembers(svc *services.Container) fiber.Handler {
+	return func(c *fiber.Ctx) error {
+		rows, err := svc.DB.Query(`
+			SELECT u.id, u.name, COALESCE(tu.is_supervisor, false)
+			FROM team_users tu
+			JOIN teams t ON t.id = tu.team_id
+			JOIN users u ON u.id = tu.user_id
+			WHERE t.id = $1 AND t.company_id = $2
+			ORDER BY u.name
+		`, c.Params("id"), c.Locals("company_id"))
+		if err != nil {
+			log.Printf("[TEAMS] failed to list members of team %s: %v", c.Params("id"), err)
+			return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "Não foi possível carregar os membros"})
+		}
+		defer rows.Close()
+		members := []fiber.Map{}
+		for rows.Next() {
+			var id, name string
+			var supervisor bool
+			if err := rows.Scan(&id, &name, &supervisor); err != nil {
+				return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "Não foi possível carregar os membros"})
+			}
+			members = append(members, fiber.Map{"user_id": id, "name": name, "is_supervisor": supervisor})
+		}
+		return c.JSON(fiber.Map{"members": members})
+	}
+}
+
 func RemoveTeamMember(svc *services.Container) fiber.Handler {
 	return func(c *fiber.Ctx) error {
 		teamID := c.Params("id")
@@ -1099,7 +1127,17 @@ func SimulateBotFlow(svc *services.Container) fiber.Handler {
 		currentID := startID
 		for len(trace) <= len(nodeItems) && currentID != "" {
 			if visited[currentID] {
-				errors = append(errors, "Ciclo detectado no bloco "+currentID)
+				// Going back to a menu is normal: the flow stops there and
+				// waits for the customer. Only a loop nothing interrupts is
+				// a mistake.
+				inLoop, waits := false, false
+				for _, step := range trace {
+					inLoop = inLoop || step["node_id"] == currentID
+					waits = waits || (inLoop && services.FlowNodeWaits(nodeByID[step["node_id"].(string)]))
+				}
+				if !waits {
+					errors = append(errors, "Os blocos se repetem sem esperar resposta do cliente, a partir do bloco "+currentID)
+				}
 				break
 			}
 			visited[currentID] = true
@@ -2672,7 +2710,7 @@ func GetAnnouncements(svc *services.Container) fiber.Handler {
 				   EXISTS(SELECT 1 FROM announcement_reads ar WHERE ar.announcement_id = ia.id AND ar.user_id = $2) as is_read
 			FROM internal_announcements ia
 			JOIN users u ON ia.author_id = u.id
-			WHERE ia.company_id = $1
+			WHERE ia.company_id = $1 AND (ia.expires_at IS NULL OR ia.expires_at > NOW())
 			ORDER BY ia.is_pinned DESC, ia.published_at DESC
 			LIMIT 50
 		`, companyID, userID)
@@ -2707,7 +2745,16 @@ func CreateAnnouncement(svc *services.Container) fiber.Handler {
 			Priority string `json:"priority"`
 			IsPinned bool   `json:"is_pinned"`
 		}
-		c.BodyParser(&body)
+		if err := c.BodyParser(&body); err != nil {
+			return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "Dados inválidos"})
+		}
+		body.Title, body.Content = strings.TrimSpace(body.Title), strings.TrimSpace(body.Content)
+		if body.Title == "" || body.Content == "" {
+			return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "Informe o título e a mensagem"})
+		}
+		if len([]rune(body.Title)) > 500 {
+			return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "O título deve ter no máximo 500 caracteres"})
+		}
 
 		if body.Priority == "" {
 			body.Priority = "normal"
@@ -2723,6 +2770,20 @@ func CreateAnnouncement(svc *services.Container) fiber.Handler {
 		}
 
 		return c.Status(fiber.StatusCreated).JSON(fiber.Map{"id": id})
+	}
+}
+
+func DeleteAnnouncement(svc *services.Container) fiber.Handler {
+	return func(c *fiber.Ctx) error {
+		result, err := svc.DB.Exec("DELETE FROM internal_announcements WHERE id = $1 AND company_id = $2", c.Params("id"), c.Locals("company_id"))
+		if err != nil {
+			log.Printf("[ANNOUNCEMENTS] failed to delete announcement: %v", err)
+			return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "Não foi possível excluir o comunicado"})
+		}
+		if affected, _ := result.RowsAffected(); affected == 0 {
+			return c.Status(fiber.StatusNotFound).JSON(fiber.Map{"error": "Comunicado não encontrado"})
+		}
+		return c.JSON(fiber.Map{"message": "Comunicado excluído"})
 	}
 }
 
@@ -2752,7 +2813,7 @@ func GetWidgets(svc *services.Container) fiber.Handler {
 
 		rows, _ := svc.DB.Query(`
 			SELECT id, name, primary_color, greeting_message, position, is_active, created_at
-			FROM widgets WHERE company_id = $1
+			FROM widgets WHERE company_id = $1 ORDER BY created_at, id
 		`, companyID)
 
 		var widgets []map[string]interface{}
@@ -3105,16 +3166,19 @@ func getOrCreateWidgetContact(db *sql.DB, companyID, visitorID, name, email, pho
 
 	// A phone is unique per company; one that belongs to another contact is
 	// kept as informational data only.
+	// The rest is stored the way WhatsApp identifies people, so the visitor
+	// doesn't become a second contact when they write from there.
 	informedPhone := phone
-	if phone != "" {
-		var taken bool
-		if err := db.QueryRow(`
-			SELECT EXISTS (SELECT 1 FROM contacts WHERE company_id = $1 AND phone = $2
-				AND COALESCE(custom_fields->>'visitor_id', '') <> $3)
-		`, companyID, phone, visitorID).Scan(&taken); err != nil {
+	phone = services.NormalizeEvolutionPhone(phone)
+	if len(phone) < 12 {
+		phone = ""
+	}
+	if owner, exists := services.FindContactIDByPhone(db, companyID, phone); exists {
+		var sameVisitor bool
+		if err := db.QueryRow("SELECT COALESCE(custom_fields->>'visitor_id', '') = $2 FROM contacts WHERE id = $1", owner, visitorID).Scan(&sameVisitor); err != nil {
 			return "", err
 		}
-		if taken {
+		if !sameVisitor {
 			phone = ""
 		}
 	}
@@ -3158,12 +3222,13 @@ func noteWidgetKnownContact(db *sql.DB, companyID, conversationID, contactID, em
 		return
 	}
 	var name string
+	phoneOwner, _ := services.FindContactIDByPhone(db, companyID, phone)
 	err := db.QueryRow(`
 		SELECT name FROM contacts
 		WHERE company_id = $1 AND id <> $2
-		  AND (($3 <> '' AND LOWER(email) = LOWER($3)) OR ($4 <> '' AND phone = $4))
+		  AND (($3 <> '' AND LOWER(email) = LOWER($3)) OR id::text = $4)
 		ORDER BY created_at LIMIT 1
-	`, companyID, contactID, email, phone).Scan(&name)
+	`, companyID, contactID, email, phoneOwner).Scan(&name)
 	if err != nil {
 		return
 	}

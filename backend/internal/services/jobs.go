@@ -116,14 +116,30 @@ func (q *JobQueue) runWorker(ctx context.Context) {
 			q.lastPoll = time.Now()
 			q.mu.Unlock()
 			q.recoverStaleJobs(ctx)
-			if err := q.processOne(ctx); err != nil && err != sql.ErrNoRows {
-				q.mu.Lock()
-				q.lastErr = err.Error()
-				q.mu.Unlock()
-				log.Printf("[JOBS] worker %s: %v", q.workerID, err)
+			job, err := q.claim(ctx)
+			if err == nil && job.jobType == "campaign.send" {
+				// A campaign waits minutes between contacts, for hours. Run
+				// here, a few of them took every worker and bots and e-mails
+				// stopped until they finished.
+				safe.Go("campaign-job", func() { q.reportError(q.run(ctx, job)) })
+				continue
 			}
+			if err == nil {
+				err = q.run(ctx, job)
+			}
+			q.reportError(err)
 		}
 	}
+}
+
+func (q *JobQueue) reportError(err error) {
+	if err == nil || err == sql.ErrNoRows {
+		return
+	}
+	q.mu.Lock()
+	q.lastErr = err.Error()
+	q.mu.Unlock()
+	log.Printf("[JOBS] worker %s: %v", q.workerID, err)
 }
 
 func (q *JobQueue) recoverStaleJobs(ctx context.Context) {
@@ -135,16 +151,28 @@ func (q *JobQueue) recoverStaleJobs(ctx context.Context) {
 	`)
 }
 
+type claimedJob struct {
+	id, jobType, requestedFor string
+	payload                   json.RawMessage
+	attempts, maxAttempts     int
+}
+
 func (q *JobQueue) processOne(ctx context.Context) error {
-	tx, err := q.db.BeginTx(ctx, nil)
+	job, err := q.claim(ctx)
 	if err != nil {
 		return err
 	}
+	return q.run(ctx, job)
+}
+
+func (q *JobQueue) claim(ctx context.Context) (claimedJob, error) {
+	var job claimedJob
+	tx, err := q.db.BeginTx(ctx, nil)
+	if err != nil {
+		return job, err
+	}
 	defer tx.Rollback()
 
-	var id, jobType, requestedFor string
-	var payload json.RawMessage
-	var attempts, maxAttempts int
 	err = tx.QueryRowContext(ctx, `
 		SELECT id, job_type, payload, attempts, max_attempts, available_at::text
 		FROM durable_jobs
@@ -152,21 +180,24 @@ func (q *JobQueue) processOne(ctx context.Context) error {
 		ORDER BY available_at, created_at
 		FOR UPDATE SKIP LOCKED
 		LIMIT 1
-	`).Scan(&id, &jobType, &payload, &attempts, &maxAttempts, &requestedFor)
+	`).Scan(&job.id, &job.jobType, &job.payload, &job.attempts, &job.maxAttempts, &job.requestedFor)
 	if err != nil {
-		return err
+		return job, err
 	}
 	_, err = tx.ExecContext(ctx, `
 		UPDATE durable_jobs SET status = 'processing', locked_at = NOW(),
 			locked_by = $2, attempts = attempts + 1, updated_at = NOW()
 		WHERE id = $1
-	`, id, q.workerID)
+	`, job.id, q.workerID)
 	if err != nil {
-		return err
+		return job, err
 	}
-	if err = tx.Commit(); err != nil {
-		return err
-	}
+	return job, tx.Commit()
+}
+
+func (q *JobQueue) run(ctx context.Context, job claimedJob) error {
+	id, jobType, payload := job.id, job.jobType, job.payload
+	attempts, maxAttempts, requestedFor := job.attempts, job.maxAttempts, job.requestedFor
 
 	q.mu.RLock()
 	handler := q.handlers[jobType]
@@ -214,7 +245,7 @@ func (q *JobQueue) processOne(ctx context.Context) error {
 			return nil
 		}
 	}
-	_, err = q.db.ExecContext(ctx, `
+	_, err := q.db.ExecContext(ctx, `
 		UPDATE durable_jobs SET status = 'completed', completed_at = NOW(),
 			locked_at = NULL, locked_by = NULL, last_error = NULL, updated_at = NOW()
 		WHERE id = $1
