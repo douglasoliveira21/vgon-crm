@@ -142,17 +142,17 @@ func (q *JobQueue) processOne(ctx context.Context) error {
 	}
 	defer tx.Rollback()
 
-	var id, jobType string
+	var id, jobType, requestedFor string
 	var payload json.RawMessage
 	var attempts, maxAttempts int
 	err = tx.QueryRowContext(ctx, `
-		SELECT id, job_type, payload, attempts, max_attempts
+		SELECT id, job_type, payload, attempts, max_attempts, available_at::text
 		FROM durable_jobs
 		WHERE status = 'pending' AND available_at <= NOW()
 		ORDER BY available_at, created_at
 		FOR UPDATE SKIP LOCKED
 		LIMIT 1
-	`).Scan(&id, &jobType, &payload, &attempts, &maxAttempts)
+	`).Scan(&id, &jobType, &payload, &attempts, &maxAttempts, &requestedFor)
 	if err != nil {
 		return err
 	}
@@ -196,6 +196,21 @@ func (q *JobQueue) processOne(ctx context.Context) error {
 			return err
 		}
 		if deleted, _ := result.RowsAffected(); deleted > 0 {
+			return nil
+		}
+	}
+	if jobType == "campaign.send" {
+		// Resumed while this run was already stopping for the pause: the new
+		// request could not restart a running job, so it runs again now.
+		result, err := q.db.ExecContext(ctx, `
+			UPDATE durable_jobs SET status = 'pending', attempts = 0,
+				locked_at = NULL, locked_by = NULL, last_error = NULL, updated_at = NOW()
+			WHERE id = $1 AND available_at::text <> $2
+		`, id, requestedFor)
+		if err != nil {
+			return err
+		}
+		if requeued, _ := result.RowsAffected(); requeued > 0 {
 			return nil
 		}
 	}

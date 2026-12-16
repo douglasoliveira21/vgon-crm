@@ -37,6 +37,9 @@ func CreateEmailChannel(svc *services.Container) fiber.Handler {
 		if strings.TrimSpace(body.Name) == "" || strings.TrimSpace(body.IMAPHost) == "" || strings.TrimSpace(body.Username) == "" || strings.TrimSpace(body.Password) == "" {
 			return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "Nome, servidor IMAP, usuário e senha são obrigatórios"})
 		}
+		if err := services.CheckChannelLimit(svc.DB, companyID); err != nil {
+			return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": err.Error()})
+		}
 		settings := emailSettingsFromRequest(body, nil)
 		settingsJSON, _ := services.MarshalEmailSettings(settings, svc.Config.JWTSecret)
 

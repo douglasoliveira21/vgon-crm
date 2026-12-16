@@ -80,6 +80,7 @@ api.interceptors.response.use(
           return Promise.reject(refreshError)
         }
         wsService.pauseReconnect()
+        sessionStorage.removeItem('crm_impersonating')
         window.location.href = '/login'
       }
     }

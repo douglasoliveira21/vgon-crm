@@ -977,7 +977,7 @@ function ContactFormModal({
                 value={form.customer_company_id}
                 onChange={(e) => {
                   const selected = companies.find((company) => company.id === e.target.value)
-                  setForm({ ...form, customer_company_id: e.target.value, company_name: selected?.name || form.company_name })
+                  setForm({ ...form, customer_company_id: e.target.value, company_name: selected?.name || '' })
                 }}
                 className="input"
               >

@@ -73,7 +73,9 @@ type emailSendTarget struct {
 	ContactEmail string
 	ContactName  string
 	Subject      string
-	Settings     EmailChannelSettings
+	// ReplyTo is the stored id of the customer's latest e-mail.
+	ReplyTo     string
+	Settings    EmailChannelSettings
 	RawSettings  []byte
 }
 
@@ -157,6 +159,11 @@ func (s *EmailService) SyncChannel(companyID, channelID string) (int, error) {
 	// Even when fetchErr is set, IMAP may have returned some emails/lastUID
 	// before the failure (e.g. connection dropped mid-fetch). Save that
 	// partial progress so a retry resumes instead of redoing everything.
+	// Gmail and Outlook list the newest first; conversations are built in the
+	// order things were written. IMAP keeps its UID order, which tracks progress.
+	if settings.Provider == "gmail" || settings.Provider == "outlook" {
+		sort.SliceStable(emails, func(i, j int) bool { return emails[i].Date.Before(emails[j].Date) })
+	}
 	imported := 0
 	for _, item := range emails {
 		if item.UID > 0 && item.UID <= settings.LastUID {
@@ -224,11 +231,11 @@ func (s *EmailService) SendReply(companyID, conversationID, content string) (str
 	var externalID string
 	switch target.Settings.Provider {
 	case "gmail":
-		externalID, err = s.sendGmailReply(&target.Settings, target.ContactEmail, subject, content)
+		externalID, err = s.sendGmailReply(&target.Settings, target.ContactEmail, subject, content, target.ReplyTo)
 	case "outlook":
-		externalID, err = s.sendOutlookReply(&target.Settings, target.ContactEmail, subject, content)
+		externalID, err = s.sendOutlookReply(&target.Settings, target.ContactEmail, subject, content, target.ReplyTo)
 	default:
-		externalID, err = sendSMTPReply(target.Settings, target.ContactEmail, subject, content)
+		externalID, err = sendSMTPReply(target.Settings, target.ContactEmail, subject, content, target.ReplyTo)
 	}
 	if err != nil {
 		return "", err
@@ -279,11 +286,11 @@ func (s *EmailService) SendMarketingEmail(companyID, channelID, to, subject, con
 	var externalID string
 	switch settings.Provider {
 	case "gmail":
-		externalID, err = s.sendGmailReply(&settings, to, subject, content)
+		externalID, err = s.sendGmailReply(&settings, to, subject, content, "")
 	case "outlook":
-		externalID, err = s.sendOutlookReply(&settings, to, subject, content)
+		externalID, err = s.sendOutlookReply(&settings, to, subject, content, "")
 	default:
-		externalID, err = sendSMTPReply(settings, to, subject, content)
+		externalID, err = sendSMTPReply(settings, to, subject, content, "")
 	}
 	if err != nil {
 		return "", err
@@ -297,12 +304,15 @@ func (s *EmailService) SendMarketingEmail(companyID, channelID, to, subject, con
 func (s *EmailService) getEmailSendTarget(companyID, conversationID string) (emailSendTarget, error) {
 	var target emailSendTarget
 	err := s.db.QueryRow(`
-		SELECT ch.id, ch.name, ch.settings, COALESCE(co.email, ''), COALESCE(co.name, ''), COALESCE(c.subject, '')
+		SELECT ch.id, ch.name, ch.settings, COALESCE(co.email, ''), COALESCE(co.name, ''), COALESCE(c.subject, ''),
+		       COALESCE((SELECT m.external_id FROM messages m
+		                 WHERE m.conversation_id = c.id AND m.sender_type = 'contact' AND m.message_type = 'email'
+		                 ORDER BY m.created_at DESC LIMIT 1), '')
 		FROM conversations c
 		JOIN channels ch ON c.channel_id = ch.id
 		JOIN contacts co ON c.contact_id = co.id
 		WHERE c.id = $1 AND c.company_id = $2 AND ch.type = 'email'
-	`, conversationID, companyID).Scan(&target.ChannelID, &target.ChannelName, &target.RawSettings, &target.ContactEmail, &target.ContactName, &target.Subject)
+	`, conversationID, companyID).Scan(&target.ChannelID, &target.ChannelName, &target.RawSettings, &target.ContactEmail, &target.ContactName, &target.Subject, &target.ReplyTo)
 	if err != nil {
 		return target, fmt.Errorf("conversa de e-mail não encontrada: %w", err)
 	}
@@ -314,7 +324,7 @@ func (s *EmailService) getEmailSendTarget(companyID, conversationID string) (ema
 	return target, nil
 }
 
-func (s *EmailService) sendGmailReply(settings *EmailChannelSettings, to, subject, body string) (string, error) {
+func (s *EmailService) sendGmailReply(settings *EmailChannelSettings, to, subject, body, replyTo string) (string, error) {
 	if err := s.ensureOAuthAccess(settings); err != nil {
 		return "", err
 	}
@@ -322,7 +332,7 @@ func (s *EmailService) sendGmailReply(settings *EmailChannelSettings, to, subjec
 	if from == "" {
 		from = settings.Username
 	}
-	rawMessage := buildRawEmail(from, to, subject, body)
+	rawMessage := buildRawEmail(from, to, subject, body, replyTo)
 	payload, _ := json.Marshal(map[string]string{
 		"raw": base64.RawURLEncoding.EncodeToString([]byte(rawMessage)),
 	})
@@ -348,9 +358,20 @@ func (s *EmailService) sendGmailReply(settings *EmailChannelSettings, to, subjec
 	return "gmail:sent:" + uuid.New().String(), nil
 }
 
-func (s *EmailService) sendOutlookReply(settings *EmailChannelSettings, to, subject, body string) (string, error) {
+func (s *EmailService) sendOutlookReply(settings *EmailChannelSettings, to, subject, body, replyTo string) (string, error) {
 	if err := s.ensureOAuthAccess(settings); err != nil {
 		return "", err
+	}
+	if id := strings.TrimPrefix(replyTo, "outlook:"); id != replyTo && id != "" {
+		// Answering the original keeps both sides in the same thread. It only
+		// falls through when the original is gone, so nothing is sent twice.
+		sent, err := sendOutlookThreadReply(settings.AccessToken, id, to, body)
+		if err != nil {
+			return "", err
+		}
+		if sent {
+			return "outlook:sent:" + uuid.New().String(), nil
+		}
 	}
 	payload, _ := json.Marshal(map[string]interface{}{
 		"message": map[string]interface{}{
@@ -380,6 +401,32 @@ func (s *EmailService) sendOutlookReply(settings *EmailChannelSettings, to, subj
 	return "outlook:sent:" + uuid.New().String(), nil
 }
 
+// sendOutlookThreadReply reports false when the original no longer exists.
+func sendOutlookThreadReply(accessToken, messageID, to, body string) (bool, error) {
+	payload, _ := json.Marshal(map[string]interface{}{
+		"message": map[string]interface{}{
+			"body":         map[string]string{"contentType": "Text", "content": body},
+			"toRecipients": []map[string]interface{}{{"emailAddress": map[string]string{"address": to}}},
+		},
+	})
+	req, _ := http.NewRequest("POST", "https://graph.microsoft.com/v1.0/me/messages/"+url.PathEscape(messageID)+"/reply", bytes.NewReader(payload))
+	req.Header.Set("Authorization", "Bearer "+accessToken)
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := emailHTTPClient.Do(req)
+	if err != nil {
+		return false, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusBadRequest {
+		return false, nil
+	}
+	if resp.StatusCode >= 300 {
+		respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		return false, fmt.Errorf("Microsoft Graph falhou ao responder: %s", string(respBody))
+	}
+	return true, nil
+}
+
 func (s *EmailService) ensureOAuthAccess(settings *EmailChannelSettings) error {
 	if settings.AccessToken == "" {
 		return fmt.Errorf("conta OAuth sem token de acesso")
@@ -390,7 +437,7 @@ func (s *EmailService) ensureOAuthAccess(settings *EmailChannelSettings) error {
 	return nil
 }
 
-func sendSMTPReply(settings EmailChannelSettings, to, subject, body string) (string, error) {
+func sendSMTPReply(settings EmailChannelSettings, to, subject, body, replyTo string) (string, error) {
 	host := strings.TrimSpace(settings.SMTPHost)
 	if host == "" {
 		return "", fmt.Errorf("SMTP não configurado para este canal")
@@ -420,7 +467,7 @@ func sendSMTPReply(settings EmailChannelSettings, to, subject, body string) (str
 	}
 
 	address := fmt.Sprintf("%s:%d", host, port)
-	message := []byte(buildRawEmail(from, to, subject, body))
+	message := []byte(buildRawEmail(from, to, subject, body, replyTo))
 	auth := smtp.PlainAuth("", username, password, host)
 
 	if settings.SMTPUseTLS && port == 465 {
@@ -462,9 +509,24 @@ func sendSMTPReply(settings EmailChannelSettings, to, subject, body string) (str
 	return "smtp:sent:" + uuid.New().String(), nil
 }
 
-func buildRawEmail(from, to, subject, body string) string {
+var emailHeaderBreaks = strings.NewReplacer("\r", "", "\n", "")
+
+// buildRawEmail writes the headers servers expect from a legitimate sender.
+// replyTo links the answer to the customer's message, otherwise it shows up as
+// a new conversation; ids made up here (no "@") are not Message-IDs.
+func buildRawEmail(from, to, subject, body, replyTo string) string {
+	from, to = emailHeaderBreaks.Replace(from), emailHeaderBreaks.Replace(to)
 	encodedSubject := mime.QEncoding.Encode("utf-8", subject)
-	return fmt.Sprintf("From: %s\r\nTo: %s\r\nSubject: %s\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: 8bit\r\n\r\n%s", from, to, encodedSubject, body)
+	domain := "localhost"
+	if at := strings.LastIndex(from, "@"); at >= 0 && at+1 < len(from) {
+		domain = strings.Trim(from[at+1:], "> ")
+	}
+	thread := ""
+	if replyTo = emailHeaderBreaks.Replace(replyTo); strings.Contains(replyTo, "@") && !strings.ContainsAny(replyTo, "<> ") {
+		thread = fmt.Sprintf("In-Reply-To: <%s>\r\nReferences: <%s>\r\n", replyTo, replyTo)
+	}
+	return fmt.Sprintf("Date: %s\r\nMessage-ID: <%s@%s>\r\n%s", time.Now().Format(time.RFC1123Z), uuid.New().String(), domain, thread) +
+		fmt.Sprintf("From: %s\r\nTo: %s\r\nSubject: %s\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: 8bit\r\n\r\n%s", from, to, encodedSubject, body)
 }
 
 func (s *EmailService) fetchOAuthEmails(channelID string, settings *EmailChannelSettings) ([]fetchedEmail, error) {
@@ -699,13 +761,33 @@ func (s *EmailService) saveEmail(companyID, channelID string, item fetchedEmail)
 	item.FromName = truncateRunes(item.FromName, 250)
 
 	var exists bool
-	if err := s.db.QueryRow("SELECT EXISTS(SELECT 1 FROM messages WHERE company_id = $1 AND external_id = $2)", companyID, externalID).Scan(&exists); err == nil && exists {
+	// imported_emails outlives the message, so a deleted contact or message
+	// doesn't come back when the mailbox is read again.
+	if err := s.db.QueryRow(`
+		SELECT EXISTS(SELECT 1 FROM messages WHERE company_id = $1 AND external_id = $2)
+		    OR EXISTS(SELECT 1 FROM imported_emails WHERE channel_id = $3 AND external_id = $2)
+	`, companyID, externalID, channelID).Scan(&exists); err != nil {
+		return false, err
+	}
+	if exists {
 		return false, nil
+	}
+	remember := func() error {
+		_, err := s.db.Exec(`INSERT INTO imported_emails (channel_id, external_id) VALUES ($1, $2) ON CONFLICT DO NOTHING`, channelID, externalID)
+		return err
 	}
 
 	contactID, err := s.getOrCreateEmailContact(companyID, item.FromName, item.FromEmail)
 	if err != nil {
 		return false, err
+	}
+
+	var blocked bool
+	if err := s.db.QueryRow("SELECT COALESCE(is_blocked, false) FROM contacts WHERE id = $1 AND company_id = $2", contactID, companyID).Scan(&blocked); err != nil {
+		return false, err
+	}
+	if blocked {
+		return false, remember()
 	}
 
 	conversationID, isNew, isResolved, err := s.getOrCreateEmailConversation(companyID, contactID, channelID, item.Subject)
@@ -740,6 +822,10 @@ func (s *EmailService) saveEmail(companyID, channelID string, item fetchedEmail)
 		return false, err
 	}
 
+	if err := remember(); err != nil {
+		log.Printf("[EMAIL] failed to remember message %s of channel %s: %v", externalID, channelID, err)
+	}
+
 	preview := truncatePreview(content, 160)
 	reopened := false
 	if isResolved {
@@ -749,7 +835,8 @@ func (s *EmailService) saveEmail(companyID, channelID string, item fetchedEmail)
 		result, reopenErr := s.db.Exec(`
 			UPDATE conversations
 			SET status = 'open', resolved_at = NULL,
-			    last_message_at = $1, last_message_preview = $2,
+			    last_message_preview = CASE WHEN last_message_at > $1 THEN last_message_preview ELSE $2 END,
+			    last_message_at = GREATEST(COALESCE(last_message_at, $1), $1),
 			    unread_count = COALESCE(unread_count, 0) + 1, updated_at = NOW()
 			WHERE id = $3 AND company_id = $4
 			  AND (resolved_at IS NULL OR resolved_at < $1::timestamp + INTERVAL '15 minutes')
@@ -766,7 +853,7 @@ func (s *EmailService) saveEmail(companyID, channelID string, item fetchedEmail)
 		_, err = s.db.Exec(`
 			UPDATE conversations
 			SET last_message_at = GREATEST(COALESCE(last_message_at, $1), $1),
-			    last_message_preview = $2,
+			    last_message_preview = CASE WHEN last_message_at > $1 THEN last_message_preview ELSE $2 END,
 			    subject = COALESCE(NULLIF(subject, ''), $3),
 			    updated_at = NOW()
 			WHERE id = $4 AND company_id = $5
@@ -774,9 +861,11 @@ func (s *EmailService) saveEmail(companyID, channelID string, item fetchedEmail)
 	} else {
 		_, err = s.db.Exec(`
 			UPDATE conversations
-			SET last_message_at = $1, last_message_preview = $2, unread_count = COALESCE(unread_count, 0) + 1, subject = COALESCE(NULLIF(subject, ''), $3), updated_at = NOW()
+			SET last_message_at = CASE WHEN $6 THEN $1 ELSE GREATEST(COALESCE(last_message_at, $1), $1) END,
+			    last_message_preview = CASE WHEN NOT $6 AND last_message_at > $1 THEN last_message_preview ELSE $2 END,
+			    unread_count = COALESCE(unread_count, 0) + 1, subject = COALESCE(NULLIF(subject, ''), $3), updated_at = NOW()
 			WHERE id = $4 AND company_id = $5
-		`, createdAt, preview, item.Subject, conversationID, companyID)
+		`, createdAt, preview, item.Subject, conversationID, companyID, isNew)
 	}
 	if err != nil {
 		return false, err

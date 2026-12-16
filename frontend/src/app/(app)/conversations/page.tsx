@@ -18,6 +18,7 @@ import {
   Tag,
   ArrowRightLeft,
   ChevronRight,
+  AlertCircle,
   CheckCheck,
   Check,
   CheckCircle,
@@ -1525,6 +1526,8 @@ export default function ConversationsPage() {
         return <CheckCheck size={14} className="text-blue-500" />
       case 'delivered':
         return <CheckCheck size={14} className="text-gray-400" />
+      case 'failed':
+        return <span title="Não foi entregue ao cliente" className="inline-flex items-center gap-1 text-[11px] font-medium text-red-600"><AlertCircle size={14} /> Não entregue</span>
       default:
         return <Check size={14} className="text-gray-400" />
     }

@@ -1863,7 +1863,7 @@ func createCampaignRecipients(tx *sql.Tx, campaignID, companyID, filterTag strin
 			  )
 			  AND NOT EXISTS (
 				SELECT 1 FROM contact_channel_consents consent
-				WHERE consent.contact_id = c.id AND consent.channel = 'whatsapp'
+				WHERE consent.contact_id = c.id AND consent.channel IN ('whatsapp', 'marketing')
 				  AND consent.purpose = 'marketing' AND consent.status IN ('revoked', 'denied', 'opted_out')
 			  )
 			  AND NOT EXISTS (
@@ -1888,7 +1888,7 @@ func createCampaignRecipients(tx *sql.Tx, campaignID, companyID, filterTag strin
 			  AND COALESCE(c.is_opted_out, false) = false
 			  AND COALESCE(c.is_blocked, false) = false
 			  AND NOT EXISTS (SELECT 1 FROM campaign_suppressions s WHERE s.company_id = c.company_id AND s.channel = 'whatsapp' AND s.destination = regexp_replace(c.phone, '\D', '', 'g'))
-			  AND NOT EXISTS (SELECT 1 FROM contact_channel_consents consent WHERE consent.contact_id = c.id AND consent.channel = 'whatsapp' AND consent.purpose = 'marketing' AND consent.status IN ('revoked', 'denied', 'opted_out'))
+			  AND NOT EXISTS (SELECT 1 FROM contact_channel_consents consent WHERE consent.contact_id = c.id AND consent.channel IN ('whatsapp', 'marketing') AND consent.purpose = 'marketing' AND consent.status IN ('revoked', 'denied', 'opted_out'))
 			  AND NOT EXISTS (
 				SELECT 1 FROM campaign_contacts previous JOIN campaigns pc ON pc.id = previous.campaign_id
 				WHERE previous.contact_id = c.id AND previous.status IN ('sent', 'delivered', 'read', 'replied')
@@ -1907,7 +1907,7 @@ func createCampaignRecipients(tx *sql.Tx, campaignID, companyID, filterTag strin
 			  AND COALESCE(c.is_opted_out, false) = false
 			  AND COALESCE(c.is_blocked, false) = false
 			  AND NOT EXISTS (SELECT 1 FROM campaign_suppressions s WHERE s.company_id = c.company_id AND s.channel = 'whatsapp' AND s.destination = regexp_replace(c.phone, '\D', '', 'g'))
-			  AND NOT EXISTS (SELECT 1 FROM contact_channel_consents consent WHERE consent.contact_id = c.id AND consent.channel = 'whatsapp' AND consent.purpose = 'marketing' AND consent.status IN ('revoked', 'denied', 'opted_out'))
+			  AND NOT EXISTS (SELECT 1 FROM contact_channel_consents consent WHERE consent.contact_id = c.id AND consent.channel IN ('whatsapp', 'marketing') AND consent.purpose = 'marketing' AND consent.status IN ('revoked', 'denied', 'opted_out'))
 			  AND NOT EXISTS (
 				SELECT 1 FROM campaign_contacts previous JOIN campaigns pc ON pc.id = previous.campaign_id
 				WHERE previous.contact_id = c.id AND previous.status IN ('sent', 'delivered', 'read', 'replied')
@@ -2001,11 +2001,14 @@ func runCampaignSender(ctx context.Context, svc *services.Container, campaignID,
 		}
 		_, _ = svc.DB.ExecContext(ctx, `
 			UPDATE campaign_contacts cc SET status = 'failed', locked_at = NULL,
-				error_message = 'Contato bloqueado, sem consentimento ou em lista de supressão'
+				error_message = CASE WHEN NULLIF(TRIM(c.phone), '') IS NULL THEN 'Contato sem telefone'
+					ELSE 'Contato bloqueado, sem consentimento ou em lista de supressão' END
 			FROM contacts c
 			WHERE cc.campaign_id = $1 AND cc.contact_id = c.id AND cc.status = 'pending'
 			  AND (
 				COALESCE(c.is_opted_out, false) OR COALESCE(c.is_blocked, false)
+				-- Never picked for sending, so it kept the campaign waiting forever.
+				OR NULLIF(TRIM(c.phone), '') IS NULL
 				OR EXISTS (
 					SELECT 1 FROM campaign_suppressions s
 					WHERE s.company_id = c.company_id AND s.channel = 'whatsapp'
@@ -2013,7 +2016,7 @@ func runCampaignSender(ctx context.Context, svc *services.Container, campaignID,
 				)
 				OR EXISTS (
 					SELECT 1 FROM contact_channel_consents consent
-					WHERE consent.contact_id = c.id AND consent.channel = 'whatsapp'
+					WHERE consent.contact_id = c.id AND consent.channel IN ('whatsapp', 'marketing')
 					  AND consent.purpose = 'marketing'
 					  AND consent.status IN ('revoked', 'denied', 'opted_out')
 				)
@@ -3582,23 +3585,5 @@ func GetUsers(svc *services.Container) fiber.Handler {
 		}
 
 		return c.JSON(fiber.Map{"users": users})
-	}
-}
-
-func CreateUser(svc *services.Container) fiber.Handler {
-	return func(c *fiber.Ctx) error {
-		companyID := c.Locals("company_id").(string)
-
-		var body struct {
-			Name     string `json:"name"`
-			Email    string `json:"email"`
-			Password string `json:"password"`
-			RoleID   string `json:"role_id"`
-		}
-		c.BodyParser(&body)
-
-		// This would typically hash the password and create the user
-		// Simplified for brevity
-		return c.Status(fiber.StatusCreated).JSON(fiber.Map{"message": "User created", "company_id": companyID})
 	}
 }

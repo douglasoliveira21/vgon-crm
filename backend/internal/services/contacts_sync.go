@@ -14,6 +14,18 @@ import (
 	"github.com/google/uuid"
 )
 
+// contactPhoneFromJid ignores identifiers that are not a person's phone. A
+// "@lid" is an internal WhatsApp code whose digits look like a number, and
+// each one became a contact nobody could message.
+func contactPhoneFromJid(jid string) string {
+	for _, suffix := range []string{"@lid", "@g.us", "@broadcast", "@newsletter"} {
+		if strings.Contains(jid, suffix) {
+			return ""
+		}
+	}
+	return extractPhoneFromJid(jid)
+}
+
 // SyncContacts fetches contacts from Evolution API and saves to database
 func (s *EvolutionService) SyncContacts(instanceName, companyID string) (int, error) {
 	// Try multiple endpoint formats (varies by Evolution API version)
@@ -74,13 +86,19 @@ func (s *EvolutionService) SyncContacts(instanceName, companyID string) (int, er
 		// Try to get the phone number from different fields
 		var phone string
 
+		// Accounts listed by their private "@lid" may carry the phone apart.
+		for _, key := range []string{"remoteJidAlt", "phoneNumber", "jidAlt"} {
+			if jid, ok := contact[key].(string); ok && phone == "" && strings.Contains(jid, "@") {
+				phone = contactPhoneFromJid(jid)
+			}
+		}
 		// Try remoteJid first (format: 5531999999999@s.whatsapp.net)
-		if jid, ok := contact["remoteJid"].(string); ok && jid != "" {
-			phone = extractPhoneFromJid(jid)
+		if jid, ok := contact["remoteJid"].(string); ok && jid != "" && phone == "" {
+			phone = contactPhoneFromJid(jid)
 		}
 		if phone == "" {
 			if jid, ok := contact["jid"].(string); ok && jid != "" {
-				phone = extractPhoneFromJid(jid)
+				phone = contactPhoneFromJid(jid)
 			}
 		}
 		// Try id field - could be JID or internal ID
@@ -88,7 +106,7 @@ func (s *EvolutionService) SyncContacts(instanceName, companyID string) (int, er
 			if id, ok := contact["id"].(string); ok && id != "" {
 				// Only use if it looks like a JID (contains @)
 				if strings.Contains(id, "@") {
-					phone = extractPhoneFromJid(id)
+					phone = contactPhoneFromJid(id)
 				}
 			}
 		}

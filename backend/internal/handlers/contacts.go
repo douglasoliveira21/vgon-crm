@@ -103,8 +103,41 @@ func MergeContacts(svc *services.Container) fiber.Handler {
 				avatar_url = COALESCE(target.avatar_url, source.avatar_url),
 				notes = CONCAT_WS(E'\n', NULLIF(target.notes, ''), NULLIF(source.notes, '')),
 				custom_fields = COALESCE(source.custom_fields, '{}'::jsonb) || COALESCE(target.custom_fields, '{}'::jsonb),
+				customer_company_id = COALESCE(target.customer_company_id, source.customer_company_id),
+				company_name = COALESCE(NULLIF(target.company_name, ''), source.company_name),
+				position = COALESCE(NULLIF(target.position, ''), source.position),
+				city = COALESCE(NULLIF(target.city, ''), source.city),
+				state = COALESCE(NULLIF(target.state, ''), source.state),
+				origin = COALESCE(NULLIF(target.origin, ''), source.origin),
+				assigned_to = COALESCE(target.assigned_to, source.assigned_to),
+				glpi_cnpj = CASE WHEN target.glpi_cnpj IS NULL THEN source.glpi_cnpj ELSE target.glpi_cnpj END,
+				glpi_entity_id = CASE WHEN target.glpi_cnpj IS NULL THEN source.glpi_entity_id ELSE target.glpi_entity_id END,
+				glpi_entity_name = CASE WHEN target.glpi_cnpj IS NULL THEN source.glpi_entity_name ELSE target.glpi_entity_name END,
+				glpi_validated_at = CASE WHEN target.glpi_cnpj IS NULL THEN source.glpi_validated_at ELSE target.glpi_validated_at END,
+				is_blocked = COALESCE(target.is_blocked, false) OR COALESCE(source.is_blocked, false),
+				blocked_at = COALESCE(target.blocked_at, source.blocked_at),
+				blocked_by = COALESCE(target.blocked_by, source.blocked_by),
+				-- A refusal always survives: it is the same person.
+				is_opted_out = choice.refused,
+				opted_out_at = CASE WHEN choice.use_source THEN source.opted_out_at ELSE target.opted_out_at END,
+				opt_out_reason = CASE WHEN choice.use_source THEN source.opt_out_reason ELSE target.opt_out_reason END,
+				opt_out_source = CASE WHEN choice.use_source THEN source.opt_out_source ELSE target.opt_out_source END,
+				consent_status = CASE WHEN choice.use_source THEN source.consent_status ELSE target.consent_status END,
+				consent_source = CASE WHEN choice.use_source THEN source.consent_source ELSE target.consent_source END,
+				consent_text = CASE WHEN choice.use_source THEN source.consent_text ELSE target.consent_text END,
+				consent_given_at = CASE WHEN choice.use_source THEN source.consent_given_at ELSE target.consent_given_at END,
+				consent_revoked_at = CASE WHEN choice.use_source THEN source.consent_revoked_at ELSE target.consent_revoked_at END,
+				consent_updated_by = CASE WHEN choice.use_source THEN source.consent_updated_by ELSE target.consent_updated_by END,
 				updated_at = NOW()
 			FROM contacts source
+			CROSS JOIN LATERAL (
+				SELECT s.refused OR t.refused AS refused,
+				       NOT t.refused AND (s.refused OR t.unknown) AS use_source
+				FROM (SELECT COALESCE(source.is_opted_out, false) OR COALESCE(source.consent_status, '') IN ('revoked', 'opted_out') AS refused) s,
+				     (SELECT COALESCE(is_opted_out, false) OR COALESCE(consent_status, '') IN ('revoked', 'opted_out') AS refused,
+				             COALESCE(consent_status, 'unknown') = 'unknown' AS unknown
+				      FROM contacts WHERE id = $1 AND company_id = $3) t
+			) choice
 			WHERE target.id = $1 AND source.id = $2
 			  AND target.company_id = $3 AND source.company_id = $3
 		`, primaryID, body.DuplicateID, companyID, sourcePhone)
@@ -125,6 +158,15 @@ func MergeContacts(svc *services.Container) fiber.Handler {
 			   AND duplicate.campaign_id = existing.campaign_id`, []interface{}{primaryID, body.DuplicateID}},
 			{`UPDATE campaign_contacts SET contact_id = $1 WHERE contact_id = $2`, []interface{}{primaryID, body.DuplicateID}},
 			{`UPDATE contact_consents SET contact_id = $1 WHERE contact_id = $2`, []interface{}{primaryID, body.DuplicateID}},
+			{`UPDATE contact_channel_consents existing SET
+				status = duplicate.status, source = duplicate.source, consent_text = duplicate.consent_text,
+				proof = duplicate.proof, given_at = duplicate.given_at, revoked_at = duplicate.revoked_at,
+				updated_by = duplicate.updated_by, updated_at = NOW()
+			 FROM contact_channel_consents duplicate
+			 WHERE duplicate.contact_id = $2 AND existing.contact_id = $1
+			   AND duplicate.channel = existing.channel AND duplicate.purpose = existing.purpose
+			   AND existing.status NOT IN ('revoked', 'denied', 'opted_out')
+			   AND (duplicate.status IN ('revoked', 'denied', 'opted_out') OR existing.status = 'unknown')`, []interface{}{primaryID, body.DuplicateID}},
 			{`DELETE FROM contact_channel_consents duplicate USING contact_channel_consents existing
 			 WHERE duplicate.contact_id = $2 AND existing.contact_id = $1
 			   AND duplicate.channel = existing.channel AND duplicate.purpose = existing.purpose`, []interface{}{primaryID, body.DuplicateID}},

@@ -156,7 +156,7 @@ func GetAdminSessions(svc *services.Container) fiber.Handler {
 			FROM refresh_tokens rt
 			JOIN users u ON u.id = rt.user_id
 			JOIN companies co ON co.id = u.company_id
-			WHERE rt.expires_at > NOW()
+			WHERE rt.expires_at > NOW() AND rt.revoked_at IS NULL
 			ORDER BY COALESCE(rt.last_used_at, rt.created_at) DESC LIMIT 300
 		`)
 		if err != nil {
@@ -197,7 +197,7 @@ func GetAdminSecuritySummary(svc *services.Container) fiber.Handler {
 		_ = svc.DB.QueryRow("SELECT COUNT(*) FROM login_events WHERE success = false AND created_at >= NOW() - INTERVAL '24 hours'").Scan(&failedLogins)
 		_ = svc.DB.QueryRow("SELECT COUNT(*) FROM users WHERE is_super_admin = true").Scan(&superAdmins)
 		_ = svc.DB.QueryRow("SELECT COUNT(*) FROM users WHERE is_super_admin = true AND COALESCE(two_factor_enabled, false) = false").Scan(&without2FA)
-		_ = svc.DB.QueryRow("SELECT COUNT(*) FROM refresh_tokens WHERE expires_at > NOW()").Scan(&activeSessions)
+		_ = svc.DB.QueryRow("SELECT COUNT(*) FROM refresh_tokens WHERE expires_at > NOW() AND revoked_at IS NULL").Scan(&activeSessions)
 		return c.JSON(fiber.Map{"failed_logins_24h": failedLogins, "super_admins": superAdmins, "super_admins_without_2fa": without2FA, "active_sessions": activeSessions})
 	}
 }
@@ -251,6 +251,14 @@ func ImpersonateTenant(svc *services.Container) fiber.Handler {
 			Name: "crm_access", Value: access, Path: "/", HTTPOnly: true,
 			Secure: secure, SameSite: fiber.CookieSameSiteLaxMode,
 			MaxAge: int((2 * time.Hour).Seconds()),
+		})
+		// The refresh cookie still belongs to the administrator. Without this
+		// marker the support session, once expired, was silently renewed as
+		// the administrator's own.
+		c.Cookie(&fiber.Cookie{
+			Name: supportSessionCookie, Value: "1", Path: "/api/auth", HTTPOnly: true,
+			Secure: secure, SameSite: fiber.CookieSameSiteLaxMode,
+			MaxAge: int(svc.Config.JWTRefreshExpiry.Seconds()),
 		})
 		logAuditEvent(svc.DB, c, "admin.tenant.impersonate", "company", tenantID, fiber.Map{"reason": body.Reason, "target_user_id": id, "target_email": email})
 		return c.JSON(fiber.Map{"impersonating": true, "user": fiber.Map{"id": id, "company_id": companyID, "name": name, "email": email, "role_slug": roleSlug, "role_name": roleName, "is_online": isOnline, "is_super_admin": false}})

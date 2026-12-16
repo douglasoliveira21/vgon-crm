@@ -117,6 +117,51 @@ func TestSaveEmailNotifiesAndReopens(t *testing.T) {
 	if status, preview, unread, total := state(); status != "open" || unread != 1 || preview != "ainda preciso de ajuda" || total != 1 {
 		t.Fatalf("reply to resolved: %s %d %q total=%d", status, unread, preview, total)
 	}
+
+	// An older message read later doesn't take over the conversation's preview.
+	save("late", "antigo", now.Add(-time.Hour))
+	if _, preview, unread, _ := state(); preview != "ainda preciso de ajuda" || unread != 2 {
+		t.Fatalf("older message: %d %q", unread, preview)
+	}
+
+	again := func(id string) bool {
+		t.Helper()
+		ok, err := s.saveEmail(company, channel, fetchedEmail{MessageID: id + company, FromEmail: "c@x.y", Subject: "S", Body: "x", Date: now})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return ok
+	}
+	if _, err := db.Exec(`UPDATE contacts SET is_blocked = true WHERE company_id = $1`, company); err != nil {
+		t.Fatal(err)
+	}
+	if again("blocked") {
+		t.Fatal("blocked sender was accepted")
+	}
+	if _, err := db.Exec(`DELETE FROM contacts WHERE company_id = $1`, company); err != nil {
+		t.Fatal(err)
+	}
+	if again("1") || again("blocked") {
+		t.Fatal("an e-mail already read came back after the contact was deleted")
+	}
+	if !again("new") {
+		t.Fatal("a new e-mail was refused")
+	}
+}
+
+func TestRawEmailHeaders(t *testing.T) {
+	reply := buildRawEmail("a@x.y", "b@x.y\r\nBcc: z@x.y", "Olá", "corpo", "id1@cliente")
+	for _, want := range []string{"Date: ", "@x.y>\r\nIn-Reply-To: <id1@cliente>\r\nReferences: <id1@cliente>\r\nFrom: a@x.y\r\n", "\r\n\r\ncorpo"} {
+		if !strings.Contains(reply, want) {
+			t.Fatalf("missing %q in %q", want, reply)
+		}
+	}
+	if strings.Contains(reply, "\r\nBcc:") {
+		t.Fatal("header injection")
+	}
+	if strings.Contains(buildRawEmail("a@x.y", "b@x.y", "S", "c", "outlook:abc"), "In-Reply-To") {
+		t.Fatal("internal id used as Message-ID")
+	}
 }
 
 func TestInteractiveReplyUsesChosenOption(t *testing.T) {

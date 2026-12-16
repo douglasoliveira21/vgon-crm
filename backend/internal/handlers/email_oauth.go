@@ -41,6 +41,9 @@ func StartEmailOAuth(svc *services.Container) fiber.Handler {
 		companyID := c.Locals("company_id").(string)
 		userID := c.Locals("user_id").(string)
 
+		if err := services.CheckChannelLimit(svc.DB, companyID); err != nil {
+			return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": err.Error()})
+		}
 		redirectURI := emailOAuthRedirectURI(svc, provider)
 		state, err := signEmailOAuthState(svc.Config.JWTSecret, emailOAuthState{
 			CompanyID: companyID,
@@ -74,6 +77,9 @@ func EmailOAuthCallback(svc *services.Container) fiber.Handler {
 			return c.Status(fiber.StatusBadRequest).SendString("Estado OAuth inválido ou expirado")
 		}
 
+		if err := services.CheckChannelLimit(svc.DB, state.CompanyID); err != nil {
+			return c.Status(fiber.StatusBadRequest).SendString(err.Error())
+		}
 		redirectURI := emailOAuthRedirectURI(svc, provider)
 		token, err := exchangeEmailOAuthCode(svc, provider, code, redirectURI)
 		if err != nil {

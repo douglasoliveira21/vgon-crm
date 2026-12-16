@@ -242,7 +242,8 @@ func (s *ContactService) UpdateContact(contactID, companyID string, req *UpdateC
 			-- '' as a number and allowed a single contact without phone.
 			phone = CASE WHEN $4::text IS NULL THEN phone ELSE NULLIF($4::text, '') END,
 			email = COALESCE($5, email),
-			customer_company_id = COALESCE(NULLIF($6, '')::uuid, customer_company_id),
+			-- '' unlinks the company; an omitted field keeps it.
+			customer_company_id = CASE WHEN $6::text IS NULL THEN customer_company_id ELSE NULLIF($6::text, '')::uuid END,
 			company_name = COALESCE($7, company_name),
 			position = COALESCE($8, position),
 			city = COALESCE($9, city),
@@ -271,7 +272,7 @@ func (s *ContactService) UpdateContact(contactID, companyID string, req *UpdateC
 			consent_revoked_at = CASE WHEN NULLIF($17, '') IN ('revoked', 'opted_out') THEN COALESCE(consent_revoked_at, NOW()) WHEN NULLIF($17, '') = 'granted' THEN NULL ELSE consent_revoked_at END,
 			updated_at = NOW()
 		WHERE id = $1 AND company_id = $2
-	`, contactID, companyID, req.Name, req.Phone, req.Email, stringPtrValue(req.CustomerCompanyID), req.CompanyName,
+	`, contactID, companyID, req.Name, req.Phone, req.Email, req.CustomerCompanyID, req.CompanyName,
 		req.Position, req.City, req.State, req.Origin, req.Notes, req.AssignedTo, req.IsOptedOut, req.OptOutReason, req.OptOutSource,
 		stringPtrValue(req.ConsentStatus), req.ConsentSource, req.ConsentText)
 	if err != nil {

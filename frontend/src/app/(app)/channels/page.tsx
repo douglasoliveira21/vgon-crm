@@ -297,8 +297,8 @@ export default function ChannelsPage() {
       await api.post(`/whatsapp/instances/${instanceId}/disconnect`)
       setInstances((prev) => prev.map((inst) => inst.id === instanceId ? { ...inst, status: 'disconnected' } : inst))
       toast.success('Instancia desconectada')
-    } catch {
-      toast.error('Erro ao desconectar')
+    } catch (error: any) {
+      toast.error(error.response?.data?.error || 'Erro ao desconectar')
     }
   }
 
@@ -308,8 +308,8 @@ export default function ChannelsPage() {
       await api.delete(`/whatsapp/instances/${instanceId}`)
       setInstances((prev) => prev.filter((inst) => inst.id !== instanceId))
       toast.success('Instancia removida')
-    } catch {
-      toast.error('Erro ao remover')
+    } catch (error: any) {
+      toast.error(error.response?.data?.error || 'Erro ao remover')
     }
   }
 

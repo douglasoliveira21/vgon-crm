@@ -269,7 +269,6 @@ func SetupRoutes(app *fiber.App, svc *services.Container, wsHub *websocket.Hub) 
 	// Users
 	users := protected.Group("/users", middleware.RBACMiddleware("users.view"))
 	users.Get("/", GetUsers(svc))
-	users.Post("/", middleware.RBACMiddleware("users.manage"), CreateUser(svc))
 	protected.Get("/jobs/dead-letter", middleware.RBACMiddleware("audit.view"), ListDeadLetterJobs(svc, false))
 	protected.Post("/jobs/dead-letter/:id/retry", middleware.RBACMiddleware("audit.view"), RetryDeadLetterJob(svc, false))
 

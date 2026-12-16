@@ -209,6 +209,9 @@ func (s *EvolutionService) webhookConfig(instanceName string) map[string]interfa
 
 // CreateInstance creates a new WhatsApp instance via Evolution API
 func (s *EvolutionService) CreateInstance(req *CreateInstanceRequest) (*models.WhatsAppInstance, error) {
+	if err := CheckChannelLimit(s.db, req.CompanyID); err != nil {
+		return nil, err
+	}
 	payload := map[string]interface{}{
 		"instanceName": req.InstanceName,
 		"qrcode":       true,
@@ -527,6 +530,9 @@ func (s *EvolutionService) DisconnectInstance(instanceName string) error {
 		return fmt.Errorf("failed to call Evolution API: %w", err)
 	}
 	defer resp.Body.Close()
+	if err := evolutionRemovalError("desconectar", resp); err != nil {
+		return err
+	}
 
 	if _, err := s.db.Exec("UPDATE whatsapp_instances SET status = 'disconnected', qrcode = NULL, updated_at = NOW() WHERE instance_name = $1", instanceName); err != nil {
 		log.Printf("[EVOLUTION] failed to mark instance %s disconnected: %v", instanceName, err)
@@ -553,11 +559,56 @@ func (s *EvolutionService) DeleteInstance(instanceName string) error {
 	}
 	defer resp.Body.Close()
 
-	// Remove from database
-	if _, err := s.db.Exec("DELETE FROM whatsapp_instances WHERE instance_name = $1", instanceName); err != nil {
-		log.Printf("[EVOLUTION] failed to delete instance %s: %v", instanceName, err)
+	if err := evolutionRemovalError("remover", resp); err != nil {
+		return err
 	}
 
+	// The channel row stays because conversations point at it, but it must not
+	// look connected (or count against the plan) without an instance.
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec(`
+		UPDATE channels SET status = 'disconnected', is_active = false, updated_at = NOW()
+		WHERE id = (SELECT channel_id FROM whatsapp_instances WHERE instance_name = $1)
+	`, instanceName); err != nil {
+		return err
+	}
+	if _, err := tx.Exec("DELETE FROM whatsapp_instances WHERE instance_name = $1", instanceName); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// evolutionRemovalError accepts the answers that mean the instance is already
+// gone or logged out; anything else left WhatsApp connected.
+func evolutionRemovalError(action string, resp *http.Response) error {
+	if resp.StatusCode < 300 || resp.StatusCode == http.StatusNotFound {
+		return nil
+	}
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+	if strings.Contains(strings.ToLower(string(body)), "not connected") {
+		return nil
+	}
+	return fmt.Errorf("o servidor do WhatsApp recusou %s (código %d): %s", action, resp.StatusCode, string(body))
+}
+
+// CheckChannelLimit enforces the plan's max_channels. The website chat channel
+// is created by the widget itself and is not counted.
+func CheckChannelLimit(db *sql.DB, companyID string) error {
+	var used, limit int
+	if err := db.QueryRow(`
+		SELECT (SELECT COUNT(*) FROM channels
+		        WHERE company_id = $1 AND type IN ('whatsapp', 'email') AND COALESCE(is_active, true)),
+		       COALESCE((SELECT max_channels FROM companies WHERE id = $1), 0)
+	`, companyID).Scan(&used, &limit); err != nil {
+		return fmt.Errorf("falha ao verificar o limite de canais: %w", err)
+	}
+	if limit > 0 && used >= limit {
+		return fmt.Errorf("Limite de canais atingido (%d/%d). Aumente o plano.", used, limit)
+	}
 	return nil
 }
 
@@ -939,6 +990,23 @@ func (s *EvolutionService) handleMessageUpsert(instanceName string, event map[st
 		return
 	}
 
+	// Extract message content
+	message, _ := data["message"].(map[string]interface{})
+	msgType, content, mediaURL := extractMessageContent(message)
+	mediaFilename := extractMessageFilename(message, msgType)
+
+	// WhatsApp also pushes events that are not messages an attendant can
+	// read: reactions, deletions, edits, poll updates and protocol/system
+	// payloads. extractMessageContent reports every one of those as empty
+	// text, and persisting them showed the contact sending a blank bubble
+	// plus a phantom attachment preview in the conversation list for
+	// something they never sent. Checked before touching the contact and the
+	// conversation: a reaction used to open an empty conversation.
+	if msgType == "text" && content == "" && mediaURL == "" {
+		log.Printf("[WEBHOOK] Skipping non-renderable event %s from %s on %s (payload: %s)", messageID, phone, instanceName, messagePayloadKeys(message))
+		return
+	}
+
 	// Get or create contact
 	contactID := s.getOrCreateContact(instance.CompanyID, phone, data, instanceName)
 	if contactID == "" {
@@ -955,22 +1023,6 @@ func (s *EvolutionService) handleMessageUpsert(instanceName string, event map[st
 	conversationID := s.getOrCreateConversation(instance.CompanyID, contactID, instance.ChannelID)
 	if conversationID == "" {
 		log.Printf("[WEBHOOK] Skipping message: failed to get or create conversation for contact %s", contactID)
-		return
-	}
-
-	// Extract message content
-	message, _ := data["message"].(map[string]interface{})
-	msgType, content, mediaURL := extractMessageContent(message)
-	mediaFilename := extractMessageFilename(message, msgType)
-
-	// WhatsApp also pushes events that are not messages an attendant can
-	// read: reactions, deletions, edits, poll updates and protocol/system
-	// payloads. extractMessageContent reports every one of those as empty
-	// text, and persisting them showed the contact sending a blank bubble
-	// plus a phantom attachment preview in the conversation list for
-	// something they never sent.
-	if msgType == "text" && content == "" && mediaURL == "" {
-		log.Printf("[WEBHOOK] Skipping non-renderable event %s from %s on %s (payload: %s)", messageID, phone, instanceName, messagePayloadKeys(message))
 		return
 	}
 
@@ -1103,51 +1155,10 @@ func (s *EvolutionService) handleMessageUpdate(instanceName string, event map[st
 
 	// Determine status
 	if update, ok := data["update"].(map[string]interface{}); ok {
-		if s, ok := update["status"].(string); ok {
-			switch s {
-			case "DELIVERY_ACK", "delivery_ack", "DELIVERED":
-				status = "delivered"
-			case "READ", "read":
-				status = "read"
-			case "PLAYED", "played":
-				status = "read"
-			}
-		}
-		// Also check numeric status (Evolution v2.4.0)
-		if statusNum, ok := update["status"].(float64); ok {
-			switch int(statusNum) {
-			case 2:
-				status = "delivered"
-			case 3:
-				status = "read"
-			case 4:
-				status = "read" // played
-			}
-		}
+		status = mapMessageStatus(update["status"])
 	}
-
-	// Also check top level status field
 	if status == "" {
-		if s, ok := data["status"].(string); ok {
-			switch s {
-			case "DELIVERY_ACK", "delivery_ack", "DELIVERED":
-				status = "delivered"
-			case "READ", "read":
-				status = "read"
-			case "PLAYED", "played":
-				status = "read"
-			}
-		}
-		if statusNum, ok := data["status"].(float64); ok {
-			switch int(statusNum) {
-			case 2:
-				status = "delivered"
-			case 3:
-				status = "read"
-			case 4:
-				status = "read"
-			}
-		}
+		status = mapMessageStatus(data["status"])
 	}
 
 	if status == "" {
@@ -1156,11 +1167,17 @@ func (s *EvolutionService) handleMessageUpdate(instanceName string, event map[st
 
 	log.Printf("[WEBHOOK] Message status update: %s -> %s", messageID, status)
 
-	// Update in database
-	if _, err := s.db.Exec("UPDATE messages SET status = $1 WHERE external_id = $2", status, messageID); err != nil {
+	// Update in database. Webhooks arrive out of order, so the status only
+	// moves forward: "delivered" after "read" is old news.
+	result, err := s.db.Exec("UPDATE messages SET status = $1::text WHERE external_id = $2 AND "+messageStatusAdvances, status, messageID)
+	if err != nil {
 		log.Printf("[EVOLUTION] failed to update message %s status: %v", messageID, err)
+		return
 	}
 	s.updateCampaignMessageStatus(messageID, status)
+	if changed, _ := result.RowsAffected(); changed == 0 {
+		return
+	}
 
 	// Broadcast status update via WebSocket
 	var companyID, conversationID string
@@ -1175,12 +1192,45 @@ func (s *EvolutionService) handleMessageUpdate(instanceName string, event map[st
 	}
 }
 
+// messageStatusAdvances expects the new status in $1.
+const messageStatusAdvances = `CASE $1::text
+	WHEN 'read' THEN COALESCE(status, '') <> 'read'
+	WHEN 'delivered' THEN COALESCE(status, '') NOT IN ('read', 'delivered')
+	ELSE COALESCE(status, '') NOT IN ('read', 'delivered', 'failed')
+END`
+
+// mapMessageStatus accepts the names and the numbers WhatsApp uses for them:
+// 0 error, 1 pending, 2 reached the server, 3 delivered, 4 read, 5 played.
+func mapMessageStatus(value interface{}) string {
+	switch status := value.(type) {
+	case string:
+		switch strings.ToUpper(status) {
+		case "ERROR", "FAILED":
+			return "failed"
+		case "DELIVERY_ACK", "DELIVERED":
+			return "delivered"
+		case "READ", "PLAYED":
+			return "read"
+		}
+	case float64:
+		switch int(status) {
+		case 0:
+			return "failed"
+		case 3:
+			return "delivered"
+		case 4, 5:
+			return "read"
+		}
+	}
+	return ""
+}
+
 func (s *EvolutionService) updateCampaignMessageStatus(externalID, status string) {
 	var campaignID, campaignContactID string
 	err := s.db.QueryRow(`
 		UPDATE campaign_contact_messages
-		SET status = $1, updated_at = NOW()
-		WHERE external_id = $2
+		SET status = $1::text, updated_at = NOW()
+		WHERE external_id = $2 AND `+messageStatusAdvances+`
 		RETURNING campaign_id, campaign_contact_id
 	`, status, externalID).Scan(&campaignID, &campaignContactID)
 	if err != nil {
@@ -1198,7 +1248,18 @@ func (s *EvolutionService) updateCampaignMessageStatus(externalID, status string
 					SELECT 1 FROM campaign_contact_messages ccm
 					WHERE ccm.campaign_contact_id = cc.id AND ccm.status = 'delivered'
 				) THEN 'delivered'
+				WHEN cc.status = 'sent' AND NOT EXISTS (
+					SELECT 1 FROM campaign_contact_messages ccm
+					WHERE ccm.campaign_contact_id = cc.id AND ccm.status <> 'failed'
+				) THEN 'failed'
 				ELSE cc.status
+			END,
+			error_message = CASE
+				WHEN cc.status = 'sent' AND NOT EXISTS (
+					SELECT 1 FROM campaign_contact_messages ccm
+					WHERE ccm.campaign_contact_id = cc.id AND ccm.status <> 'failed'
+				) THEN 'O WhatsApp não conseguiu entregar a mensagem'
+				ELSE cc.error_message
 			END,
 			delivered_at = CASE
 				WHEN delivered_at IS NULL AND EXISTS (

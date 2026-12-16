@@ -198,6 +198,9 @@ func AuthRefresh(svc *services.Container) fiber.Handler {
 			RefreshToken string `json:"refresh_token"`
 		}
 		_ = c.BodyParser(&body)
+		if c.Cookies(supportSessionCookie) != "" {
+			return c.Status(fiber.StatusUnauthorized).JSON(fiber.Map{"error": "O acesso de suporte expirou. Entre novamente."})
+		}
 		if body.RefreshToken == "" {
 			body.RefreshToken = c.Cookies("crm_refresh")
 		}
@@ -215,8 +218,17 @@ func AuthRefresh(svc *services.Container) fiber.Handler {
 	}
 }
 
+// supportSessionCookie is present while an administrator is inside a tenant.
+const supportSessionCookie = "crm_support"
+
+func clearSupportCookie(c *fiber.Ctx, secure bool) {
+	c.Cookie(&fiber.Cookie{Name: supportSessionCookie, Path: "/api/auth", HTTPOnly: true,
+		Secure: secure, SameSite: fiber.CookieSameSiteLaxMode, MaxAge: -1})
+}
+
 func setAuthCookies(c *fiber.Ctx, svc *services.Container, accessToken, refreshToken string) {
 	secure := strings.EqualFold(svc.Config.AppEnv, "production")
+	clearSupportCookie(c, secure)
 	c.Cookie(&fiber.Cookie{
 		Name: "crm_access", Value: accessToken, Path: "/", HTTPOnly: true,
 		Secure: secure, SameSite: fiber.CookieSameSiteLaxMode,
@@ -231,6 +243,7 @@ func setAuthCookies(c *fiber.Ctx, svc *services.Container, accessToken, refreshT
 
 func clearAuthCookies(c *fiber.Ctx, svc *services.Container) {
 	secure := strings.EqualFold(svc.Config.AppEnv, "production")
+	clearSupportCookie(c, secure)
 	for _, cookie := range []fiber.Cookie{
 		{Name: "crm_access", Path: "/", HTTPOnly: true, Secure: secure, SameSite: fiber.CookieSameSiteLaxMode, MaxAge: -1},
 		{Name: "crm_refresh", Path: "/api/auth", HTTPOnly: true, Secure: secure, SameSite: fiber.CookieSameSiteLaxMode, MaxAge: -1},
@@ -274,6 +287,7 @@ func EndImpersonation(svc *services.Container) fiber.Handler {
 			Name: "crm_impersonator", Path: "/api/auth/impersonation", HTTPOnly: true,
 			Secure: secure, SameSite: fiber.CookieSameSiteLaxMode, MaxAge: -1,
 		})
+		clearSupportCookie(c, secure)
 		return c.JSON(fiber.Map{"message": "Sessão administrativa restaurada"})
 	}
 }
