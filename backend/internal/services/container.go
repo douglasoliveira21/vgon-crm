@@ -43,7 +43,7 @@ func NewContainer(db *sql.DB, rdb *redis.Client, cfg *config.Config, wsHub *webs
 	container.Bot = NewBotEngine(db, wsHub, container.Evolution)
 	container.Bot.EnableDurableJobs(container.Jobs)
 	container.GLPI = NewGLPIService(cfg.GLPIBaseURL, cfg.GLPIAppToken)
-	container.GLPIFlow = NewGLPIFlowEngine(db, wsHub, container.Evolution, container.GLPI, cfg.GLPIUserToken)
+	container.GLPIFlow = NewGLPIFlowEngine(db, wsHub, container.Evolution, container.GLPI, cfg.GLPIUserToken, cfg.GLPICompanyID)
 
 	// Link bot engine to evolution service
 	container.Evolution.botEngine = container.Bot

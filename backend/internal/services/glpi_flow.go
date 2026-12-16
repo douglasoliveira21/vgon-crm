@@ -4,9 +4,13 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"html"
 	"log"
+	"net/mail"
 	"strings"
+	"sync"
 	"time"
+	"unicode"
 
 	"github.com/evocrm/backend/internal/safe"
 	"github.com/evocrm/backend/internal/websocket"
@@ -27,7 +31,9 @@ type GLPIFlowState struct {
 	Phone        string `json:"phone"`         // requester phone
 	Title        string `json:"title"`         // ticket title
 	Description  string `json:"description"`   // ticket description
-	TicketID     int    `json:"ticket_id"`     // created ticket id
+	// Messages the description arrived in; only the last one opens the ticket.
+	DescriptionParts int `json:"description_parts"`
+	TicketID         int `json:"ticket_id"` // created ticket id
 }
 
 type GLPIFlowEngine struct {
@@ -38,17 +44,27 @@ type GLPIFlowEngine struct {
 	bot   *BotEngine
 	cfg   struct {
 		UserToken string
+		CompanyID string
 	}
+	// One lock per conversation: each message arrives on its own goroutine,
+	// and two of them reading the same step would both act on it.
+	locks sync.Map
+	// How long to wait after the last message before opening the ticket, so a
+	// problem described in several messages becomes one ticket.
+	descriptionWindow time.Duration
 }
 
-func NewGLPIFlowEngine(db *sql.DB, wsHub *websocket.Hub, evo *EvolutionService, glpi *GLPIService, userToken string) *GLPIFlowEngine {
+func NewGLPIFlowEngine(db *sql.DB, wsHub *websocket.Hub, evo *EvolutionService, glpi *GLPIService, userToken, companyID string) *GLPIFlowEngine {
 	e := &GLPIFlowEngine{
 		db:    db,
 		wsHub: wsHub,
 		evo:   evo,
 		glpi:  glpi,
+
+		descriptionWindow: 6 * time.Second,
 	}
 	e.cfg.UserToken = userToken
+	e.cfg.CompanyID = companyID
 	return e
 }
 
@@ -56,12 +72,60 @@ func (e *GLPIFlowEngine) SetBotEngine(bot *BotEngine) {
 	e.bot = bot
 }
 
+// Available reports whether a company may use the GLPI integration. It is one
+// helpdesk account for the whole server, so the bot blocks need the same limit
+// as the API routes: only the owner named in GLPI_COMPANY_ID or, while that is
+// not set, the company of the server's administrators.
+func (e *GLPIFlowEngine) Available(companyID string) bool {
+	if e.cfg.CompanyID != "" {
+		return companyID == e.cfg.CompanyID
+	}
+	var owner bool
+	err := e.db.QueryRow(`SELECT EXISTS (SELECT 1 FROM users WHERE company_id = $1 AND is_super_admin = true)`, companyID).Scan(&owner)
+	return err == nil && owner
+}
+
+func (e *GLPIFlowEngine) lock(conversationID string) func() {
+	value, _ := e.locks.LoadOrStore(conversationID, &sync.Mutex{})
+	mutex := value.(*sync.Mutex)
+	mutex.Lock()
+	return mutex.Unlock
+}
+
+// unavailableResult is what the parent flow gets when GLPI could not be used:
+// the CNPJ block has a branch for it, the others simply carry on.
+func unavailableResult(mode string) string {
+	if mode == "check_cnpj" {
+		return "glpi_cnpj_not_found:error"
+	}
+	return "glpi_unavailable"
+}
+
 // StartGLPIFlow initiates the GLPI ticket creation flow for a conversation
 func (e *GLPIFlowEngine) StartGLPIFlow(companyID, conversationID, contactID, instanceName, phone string, mode string) {
 	// mode: "open_ticket", "check_status" or "check_cnpj"
 	state := &GLPIFlowState{Mode: mode, ContactID: contactID, Phone: phone}
 
+	blocked := ""
+	if !e.Available(companyID) {
+		blocked = "Bloco GLPI ignorado: a integração GLPI não está liberada para esta empresa."
+	} else if phone == "" || e.resolveConversationInstance(companyID, conversationID, instanceName) == "" {
+		blocked = "Bloco GLPI ignorado: ele só funciona em conversas do WhatsApp."
+	}
+	if blocked != "" {
+		e.addInternalNote(companyID, conversationID, blocked)
+		e.resumeBotWhenWaiting(companyID, conversationID, contactID, instanceName, phone, unavailableResult(mode))
+		return
+	}
+
 	if mode == "check_status" {
+		if _, _, _, ok := e.loadValidatedCNPJ(contactID); !ok {
+			state.Step = "status_cnpj"
+			e.saveState(conversationID, state)
+			e.sendBotMessage(companyID, conversationID, instanceName, phone,
+				"🔍 *Consultar Chamado*\n\nPrimeiro, digite o *CNPJ da empresa* (com ou sem pontuação):")
+			return
+		}
 		state.Step = "ask_ticket_number"
 		e.saveState(conversationID, state)
 		e.sendBotMessage(companyID, conversationID, instanceName, phone,
@@ -74,7 +138,7 @@ func (e *GLPIFlowEngine) StartGLPIFlow(companyID, conversationID, contactID, ins
 		// it instead of asking again.
 		if cnpj, entityID, entityName, ok := e.loadValidatedCNPJ(contactID); ok {
 			e.sendBotMessage(companyID, conversationID, instanceName, phone,
-				fmt.Sprintf("✅ Você já está identificado como cliente:\n\n🏢 *Empresa:* %s\n📄 *CNPJ:* %s\n\nVou continuar o seu atendimento. 🙂", entityName, formatCNPJ(cnpj)))
+				fmt.Sprintf("✅ Você já está identificado como cliente:\n\n🏢 *Empresa:* %s\n📄 *CNPJ:* %s\n\nVou continuar o seu atendimento. 🙂", entityName, FormatCNPJ(cnpj)))
 			e.resumeBotWhenWaiting(companyID, conversationID, contactID, instanceName, phone, fmt.Sprintf("glpi_cnpj_found:%d", entityID))
 			return
 		}
@@ -100,7 +164,7 @@ func (e *GLPIFlowEngine) StartGLPIFlow(companyID, conversationID, contactID, ins
 		state.Step = "ask_full_name"
 		e.saveState(conversationID, state)
 		e.sendBotMessage(companyID, conversationID, instanceName, phone,
-			fmt.Sprintf("🎫 *Abertura de Chamado*\n\n✅ Empresa identificada: *%s*\nCNPJ: *%s*\n\nAgora, informe seu *nome completo*:", entityName, formatCNPJ(cnpj)))
+			fmt.Sprintf("🎫 *Abertura de Chamado*\n\n✅ Empresa identificada: *%s*\nCNPJ: *%s*\n\nAgora, informe seu *nome completo*:", entityName, FormatCNPJ(cnpj)))
 		return
 	}
 
@@ -113,13 +177,33 @@ func (e *GLPIFlowEngine) StartGLPIFlow(companyID, conversationID, contactID, ins
 
 // HandleGLPIMessage processes user responses during the GLPI flow
 func (e *GLPIFlowEngine) HandleGLPIMessage(companyID, conversationID, contactID, instanceName, phone, message string) bool {
+	defer e.lock(conversationID)()
+
 	state := e.loadState(conversationID)
 	if state == nil {
 		return false // No active GLPI flow
 	}
+	if contactID == "" {
+		contactID = state.ContactID
+	}
+	if !e.Available(companyID) {
+		e.CancelFlow(conversationID)
+		e.resumeBotAfterCompletion(companyID, conversationID, contactID, instanceName, phone, unavailableResult(state.Mode))
+		return true
+	}
+
+	// Photos and audios arrive without text and answered the question with
+	// nothing. Once the problem is described they are just attachments.
+	if strings.TrimSpace(message) == "" {
+		if state.Step != "collect_description" {
+			e.sendBotMessage(companyID, conversationID, instanceName, phone,
+				"✍️ Recebi seu arquivo, mas preciso que você responda *por texto*, por favor:")
+		}
+		return true
+	}
 
 	// The ticket description is free text and is kept exactly as written.
-	if state.Step != "ask_description" {
+	if state.Step != "ask_description" && state.Step != "collect_description" {
 		message = normalizeBotInput(message)
 	}
 
@@ -136,10 +220,12 @@ func (e *GLPIFlowEngine) HandleGLPIMessage(companyID, conversationID, contactID,
 		return e.handleAskEmail(companyID, conversationID, instanceName, phone, message, state)
 	case "ask_title":
 		return e.handleAskTitle(companyID, conversationID, instanceName, phone, message, state)
-	case "ask_description":
+	case "ask_description", "collect_description":
 		return e.handleAskDescription(companyID, conversationID, contactID, instanceName, phone, message, state)
+	case "status_cnpj":
+		return e.handleStatusCNPJ(companyID, conversationID, instanceName, phone, message, state)
 	case "ask_ticket_number":
-		return e.handleAskTicketNumber(companyID, conversationID, instanceName, phone, message, state)
+		return e.handleAskTicketNumber(companyID, conversationID, contactID, instanceName, phone, message, state)
 	default:
 		return false
 	}
@@ -186,15 +272,22 @@ func (e *GLPIFlowEngine) CancelFlow(conversationID string) {
 
 // --- Step handlers ---
 
+// abandon gives up on GLPI and lets the parent bot flow go on. Only cancelling
+// left that flow waiting for an answer that would never come.
+func (e *GLPIFlowEngine) abandon(companyID, conversationID string, state *GLPIFlowState, instanceName, phone string) {
+	e.CancelFlow(conversationID)
+	e.resumeBotAfterCompletion(companyID, conversationID, state.ContactID, instanceName, phone, unavailableResult(state.Mode))
+}
+
 // handleCNPJLookup runs the dedicated "sou cliente?" lookup block. It only
 // checks whether the CNPJ exists as an Entity in GLPI, confirms the customer
 // data when found, informs the user when not found, and in every terminal case
 // resumes the parent bot flow so it can branch (found vs not_found) and move on.
 func (e *GLPIFlowEngine) handleCNPJLookup(companyID, conversationID, contactID, instanceName, phone, message string, state *GLPIFlowState) bool {
-	cnpj := onlyDigits(message)
-	if len(cnpj) != 14 {
+	cnpj := cnpjFromMessage(message)
+	if cnpj == "" {
 		e.sendBotMessage(companyID, conversationID, instanceName, phone,
-			"❌ CNPJ inválido. Digite os *14 números do CNPJ*, com ou sem pontuação:")
+			"❌ CNPJ inválido. Digite os *14 caracteres do CNPJ*, com ou sem pontuação:")
 		return true
 	}
 	state.EntityCNPJ = cnpj
@@ -223,7 +316,7 @@ func (e *GLPIFlowEngine) handleCNPJLookup(companyID, conversationID, contactID, 
 
 	if len(matches) == 0 {
 		e.sendBotMessage(companyID, conversationID, instanceName, phone,
-			fmt.Sprintf("ℹ️ Não localizei o CNPJ *%s* na nossa base como cliente.\n\nSem problemas, vou dar continuidade ao seu atendimento.", formatCNPJ(cnpj)))
+			fmt.Sprintf("ℹ️ Não localizei o CNPJ *%s* na nossa base como cliente.\n\nSem problemas, vou dar continuidade ao seu atendimento.", FormatCNPJ(cnpj)))
 		e.finishCNPJLookup(companyID, conversationID, contactID, instanceName, phone, "glpi_cnpj_not_found")
 		return true
 	}
@@ -239,24 +332,30 @@ func (e *GLPIFlowEngine) handleCNPJLookup(companyID, conversationID, contactID, 
 
 	e.sendBotMessage(companyID, conversationID, instanceName, phone, buildCustomerFoundMessage(entity, cnpj))
 
-	// Persist the VALIDATED CNPJ on the CRM contact so future conversations with
-	// this phone number skip the CNPJ question entirely. Only runs here, in the
-	// matches-found branch, so unvalidated/not-found CNPJs are never saved.
-	if contactID != "" {
-		e.db.Exec(`
-			UPDATE contacts
-			SET glpi_cnpj = $1,
-			    glpi_entity_id = $2,
-			    glpi_entity_name = $3,
-			    glpi_validated_at = NOW(),
-			    company_name = CASE WHEN company_name IS NULL OR company_name = '' THEN $3 ELSE company_name END,
-			    updated_at = NOW()
-			WHERE id = $4
-		`, cnpj, entity.ID, entityName, contactID)
-	}
+	e.saveValidatedCNPJ(contactID, cnpj, entity.ID, entityName)
 
 	e.finishCNPJLookup(companyID, conversationID, contactID, instanceName, phone, fmt.Sprintf("glpi_cnpj_found:%d", entity.ID))
 	return true
+}
+
+// saveValidatedCNPJ remembers on the contact a CNPJ that GLPI recognised, so
+// the question is not asked again here or in a later conversation.
+func (e *GLPIFlowEngine) saveValidatedCNPJ(contactID, cnpj string, entityID int, entityName string) {
+	if contactID == "" || !IsCNPJ(cnpj) {
+		return
+	}
+	if _, err := e.db.Exec(`
+		UPDATE contacts
+		SET glpi_cnpj = $1,
+		    glpi_entity_id = $2,
+		    glpi_entity_name = $3,
+		    glpi_validated_at = NOW(),
+		    company_name = CASE WHEN company_name IS NULL OR company_name = '' THEN $3 ELSE company_name END,
+		    updated_at = NOW()
+		WHERE id = $4
+	`, cnpj, entityID, entityName, contactID); err != nil {
+		log.Printf("[GLPI-FLOW] failed to save validated CNPJ for contact %s: %v", contactID, err)
+	}
 }
 
 // loadValidatedCNPJ returns a previously validated GLPI CNPJ for the contact,
@@ -277,8 +376,8 @@ func (e *GLPIFlowEngine) loadValidatedCNPJ(contactID string) (cnpj string, entit
 	if err != nil {
 		return "", 0, "", false
 	}
-	cnpj = onlyDigits(storedCNPJ.String)
-	if len(cnpj) != 14 || !storedID.Valid || storedID.Int64 <= 0 {
+	cnpj = CleanCNPJ(storedCNPJ.String)
+	if !IsCNPJ(cnpj) || !storedID.Valid || storedID.Int64 <= 0 {
 		return "", 0, "", false
 	}
 	return cnpj, int(storedID.Int64), strings.TrimSpace(storedName.String), true
@@ -301,7 +400,7 @@ func buildCustomerFoundMessage(entity GLPIEntity, cnpj string) string {
 
 	msg := "✅ *Cliente localizado na nossa base!*\n\n"
 	msg += fmt.Sprintf("🏢 *Empresa:* %s\n", entityName)
-	msg += fmt.Sprintf("📄 *CNPJ:* %s\n", formatCNPJ(cnpj))
+	msg += fmt.Sprintf("📄 *CNPJ:* %s\n", FormatCNPJ(cnpj))
 	if strings.TrimSpace(entity.Phone) != "" {
 		msg += fmt.Sprintf("📞 *Telefone:* %s\n", strings.TrimSpace(entity.Phone))
 	}
@@ -331,10 +430,10 @@ func joinNonEmpty(sep string, parts ...string) string {
 }
 
 func (e *GLPIFlowEngine) handleAskEntity(companyID, conversationID, instanceName, phone, message string, state *GLPIFlowState) bool {
-	state.EntityCNPJ = onlyDigits(message)
-	if len(state.EntityCNPJ) != 14 {
+	state.EntityCNPJ = cnpjFromMessage(message)
+	if state.EntityCNPJ == "" {
 		e.sendBotMessage(companyID, conversationID, instanceName, phone,
-			"❌ CNPJ inválido. Digite os *14 números do CNPJ*, com ou sem pontuação:")
+			"❌ CNPJ inválido. Digite os *14 caracteres do CNPJ*, com ou sem pontuação:")
 		return true
 	}
 
@@ -342,7 +441,7 @@ func (e *GLPIFlowEngine) handleAskEntity(companyID, conversationID, instanceName
 	if err != nil {
 		e.sendBotMessage(companyID, conversationID, instanceName, phone,
 			"❌ Não consegui conectar ao sistema de chamados. Tente novamente mais tarde.")
-		e.CancelFlow(conversationID)
+		e.abandon(companyID, conversationID, state, instanceName, phone)
 		return true
 	}
 	defer e.glpi.KillSession(sessionToken)
@@ -357,7 +456,7 @@ func (e *GLPIFlowEngine) handleAskEntity(companyID, conversationID, instanceName
 
 	if len(matches) == 0 {
 		e.sendBotMessage(companyID, conversationID, instanceName, phone,
-			fmt.Sprintf("❌ Nenhuma empresa encontrada com o CNPJ *%s*.\n\nConfira os números e digite novamente:", formatCNPJ(state.EntityCNPJ)))
+			fmt.Sprintf("❌ Nenhuma empresa encontrada com o CNPJ *%s*.\n\nConfira os números e digite novamente:", FormatCNPJ(state.EntityCNPJ)))
 		return true
 	}
 
@@ -366,7 +465,7 @@ func (e *GLPIFlowEngine) handleAskEntity(companyID, conversationID, instanceName
 	}
 
 	// Build options message
-	msg := fmt.Sprintf("🏢 Encontrei %d entidades com o CNPJ *%s*:\n", len(matches), formatCNPJ(state.EntityCNPJ))
+	msg := fmt.Sprintf("🏢 Encontrei %d entidades com o CNPJ *%s*:\n", len(matches), FormatCNPJ(state.EntityCNPJ))
 	for i, ent := range matches {
 		if i >= 5 {
 			msg += fmt.Sprintf("\n... e mais %d resultados.", len(matches)-5)
@@ -456,29 +555,25 @@ func (e *GLPIFlowEngine) confirmEntityAndAskName(companyID, conversationID, inst
 	state.Step = "ask_full_name"
 	e.saveState(conversationID, state)
 
-	// Remember the validated CNPJ so this contact isn't asked again, here or
-	// in a later conversation.
-	if state.ContactID != "" && len(state.EntityCNPJ) == 14 {
-		if _, err := e.db.Exec(`
-			UPDATE contacts
-			SET glpi_cnpj = $1,
-			    glpi_entity_id = $2,
-			    glpi_entity_name = $3,
-			    glpi_validated_at = NOW(),
-			    company_name = CASE WHEN company_name IS NULL OR company_name = '' THEN $3 ELSE company_name END,
-			    updated_at = NOW()
-			WHERE id = $4
-		`, state.EntityCNPJ, entity.ID, entityName, state.ContactID); err != nil {
-			log.Printf("[GLPI-FLOW] failed to save validated CNPJ for contact %s: %v", state.ContactID, err)
-		}
-	}
+	e.saveValidatedCNPJ(state.ContactID, state.EntityCNPJ, entity.ID, entityName)
 	e.sendBotMessage(companyID, conversationID, instanceName, phone,
-		fmt.Sprintf("✅ Empresa identificada: *%s*\nCNPJ: *%s*\n\nAgora, informe seu *nome completo*:", entityName, formatCNPJ(state.EntityCNPJ)))
+		fmt.Sprintf("✅ Empresa identificada: *%s*\nCNPJ: *%s*\n\nAgora, informe seu *nome completo*:", entityName, FormatCNPJ(state.EntityCNPJ)))
 	return true
 }
 
 func (e *GLPIFlowEngine) handleAskFullName(companyID, conversationID, instanceName, phone, message string, state *GLPIFlowState) bool {
-	state.FullName = strings.TrimSpace(message)
+	name := strings.TrimSpace(message)
+	if letters := strings.Map(func(r rune) rune {
+		if unicode.IsLetter(r) {
+			return r
+		}
+		return -1
+	}, name); len([]rune(letters)) < 2 {
+		e.sendBotMessage(companyID, conversationID, instanceName, phone,
+			"❌ Não entendi. Digite o seu *nome completo*:")
+		return true
+	}
+	state.FullName = name
 	state.Step = "ask_email"
 	e.saveState(conversationID, state)
 
@@ -488,12 +583,22 @@ func (e *GLPIFlowEngine) handleAskFullName(companyID, conversationID, instanceNa
 }
 
 func (e *GLPIFlowEngine) handleAskEmail(companyID, conversationID, instanceName, phone, message string, state *GLPIFlowState) bool {
-	state.Email = strings.TrimSpace(message)
+	email, ok := emailAnswer(message)
+	if !ok {
+		e.sendBotMessage(companyID, conversationID, instanceName, phone,
+			"❌ E-mail inválido. Digite um e-mail como *nome@empresa.com.br* ou responda *não tenho*:")
+		return true
+	}
+	state.Email = email
 	state.Step = "ask_title"
 	e.saveState(conversationID, state)
 
+	confirmation := "📧 E-mail registrado!"
+	if email == "" {
+		confirmation = "Tudo bem, seguimos sem e-mail."
+	}
 	e.sendBotMessage(companyID, conversationID, instanceName, phone,
-		"📧 E-mail registrado!\n\nAgora, descreva em poucas palavras o *título do problema*:")
+		confirmation+"\n\nAgora, descreva em poucas palavras o *título do problema*:")
 	return true
 }
 
@@ -507,34 +612,62 @@ func (e *GLPIFlowEngine) handleAskTitle(companyID, conversationID, instanceName,
 	return true
 }
 
+// handleAskDescription gathers the description. People often split it over
+// several messages, so the ticket is only opened once they stop writing.
 func (e *GLPIFlowEngine) handleAskDescription(companyID, conversationID, contactID, instanceName, phone, message string, state *GLPIFlowState) bool {
-	state.Description = strings.TrimSpace(message)
+	state.Description = strings.TrimSpace(state.Description + "\n" + strings.TrimSpace(message))
+	state.DescriptionParts++
+	state.Step = "collect_description"
+	e.saveState(conversationID, state)
 
-	// All data collected - create ticket in GLPI
+	parts := state.DescriptionParts
+	safe.Go("glpi-open-ticket", func() {
+		time.Sleep(e.descriptionWindow)
+		defer e.lock(conversationID)()
+		latest := e.loadState(conversationID)
+		if latest == nil || latest.Step != "collect_description" || latest.DescriptionParts != parts {
+			return // cancelled, or a later message took over
+		}
+		e.openTicket(companyID, conversationID, contactID, instanceName, phone, latest)
+	})
+	return true
+}
+
+func (e *GLPIFlowEngine) openTicket(companyID, conversationID, contactID, instanceName, phone string, state *GLPIFlowState) {
 	e.sendBotMessage(companyID, conversationID, instanceName, phone,
 		"⏳ Aguarde, estou abrindo seu chamado...")
 
 	sessionToken, err := e.glpi.InitSession(e.cfg.UserToken)
 	if err != nil {
+		log.Printf("[GLPI-FLOW] failed to init session: %v", err)
 		e.sendBotMessage(companyID, conversationID, instanceName, phone,
 			"❌ Não consegui conectar ao sistema de chamados. Tente novamente mais tarde.")
-		e.CancelFlow(conversationID)
-		return true
+		e.abandon(companyID, conversationID, state, instanceName, phone)
+		return
 	}
 	defer e.glpi.KillSession(sessionToken)
 
-	// Build content with all info
+	email := state.Email
+	if email == "" {
+		email = "Não informado"
+	}
+	// GLPI reads this as HTML: unescaped, "<timeout>" vanished from the ticket.
+	field := func(value string) string {
+		return strings.ReplaceAll(html.EscapeString(value), "\n", "<br/>")
+	}
 	content := fmt.Sprintf(
 		"<b>Solicitante:</b> %s<br/><b>E-mail:</b> %s<br/><b>Telefone:</b> %s<br/><b>Empresa:</b> %s<br/><br/><b>Descrição:</b><br/>%s",
-		state.FullName, state.Email, state.Phone, state.EntityName, state.Description,
+		field(state.FullName), field(email), field(state.Phone), field(state.EntityName), field(state.Description),
 	)
 
 	ticket, err := e.glpi.CreateTicket(sessionToken, state.Title, content, state.EntityID, 1, 3)
 	if err != nil {
+		log.Printf("[GLPI-FLOW] failed to create ticket for conversation %s: %v", conversationID, err)
+		e.addInternalNote(companyID, conversationID, "O GLPI recusou a abertura do chamado: "+err.Error())
 		e.sendBotMessage(companyID, conversationID, instanceName, phone,
-			"❌ Erro ao criar chamado: "+err.Error()+"\n\nTente novamente mais tarde.")
-		e.CancelFlow(conversationID)
-		return true
+			"❌ Não consegui abrir o seu chamado agora. Tente novamente mais tarde.")
+		e.abandon(companyID, conversationID, state, instanceName, phone)
+		return
 	}
 
 	state.TicketID = ticket.ID
@@ -550,7 +683,7 @@ func (e *GLPIFlowEngine) handleAskDescription(companyID, conversationID, contact
 			"📞 Telefone: %s\n"+
 			"📋 Título: %s\n\n"+
 			"Guarde o número *#%d* para acompanhar o status do seu chamado.",
-		ticket.ID, state.EntityName, state.FullName, state.Email, state.Phone, state.Title, ticket.ID,
+		ticket.ID, state.EntityName, state.FullName, email, state.Phone, state.Title, ticket.ID,
 	)
 	e.sendBotMessage(companyID, conversationID, instanceName, phone, successMsg)
 	e.resumeBotAfterCompletion(companyID, conversationID, contactID, instanceName, phone, fmt.Sprintf("glpi_ticket_opened:%d", ticket.ID))
@@ -560,11 +693,98 @@ func (e *GLPIFlowEngine) handleAskDescription(companyID, conversationID, contact
 		e.db.Exec("UPDATE contacts SET name = $1, email = $2, company_name = $3 WHERE id = $4 AND (name IS NULL OR name = '' OR name = phone)",
 			state.FullName, state.Email, state.EntityName, contactID)
 	}
+}
 
+// emailAnswer reads the reply to "what is your e-mail". Someone without one
+// says so and gets an empty address; anything else must look like an address.
+func emailAnswer(message string) (string, bool) {
+	answer := strings.ToLower(strings.TrimSpace(message))
+	for _, field := range strings.Fields(answer) {
+		field = strings.Trim(field, "<>,;*")
+		if address, err := mail.ParseAddress(field); err == nil && strings.Contains(address.Address[strings.LastIndex(address.Address, "@"):], ".") {
+			return address.Address, true
+		}
+	}
+	if !strings.Contains(answer, "@") {
+		for _, refusal := range []string{"não", "nao", "sem email", "sem e-mail"} {
+			if strings.HasPrefix(answer, refusal) {
+				return "", true
+			}
+		}
+	}
+	return "", false
+}
+
+// handleStatusCNPJ identifies the company before a ticket lookup, since a
+// ticket is only shown to the company it belongs to.
+func (e *GLPIFlowEngine) handleStatusCNPJ(companyID, conversationID, instanceName, phone, message string, state *GLPIFlowState) bool {
+	cnpj := cnpjFromMessage(message)
+	if cnpj == "" {
+		e.sendBotMessage(companyID, conversationID, instanceName, phone,
+			"❌ CNPJ inválido. Digite os *14 caracteres do CNPJ*, com ou sem pontuação:")
+		return true
+	}
+
+	sessionToken, err := e.glpi.InitSession(e.cfg.UserToken)
+	var matches []GLPIEntity
+	if err == nil {
+		defer e.glpi.KillSession(sessionToken)
+		matches, err = e.glpi.FindEntitiesByCNPJ(sessionToken, cnpj)
+	}
+	if err != nil {
+		log.Printf("[GLPI-FLOW] failed to identify company for ticket lookup: %v", err)
+		e.sendBotMessage(companyID, conversationID, instanceName, phone,
+			"❌ Não consegui consultar o sistema de chamados. Tente novamente mais tarde.")
+		e.abandon(companyID, conversationID, state, instanceName, phone)
+		return true
+	}
+	if len(matches) == 0 {
+		e.sendBotMessage(companyID, conversationID, instanceName, phone,
+			fmt.Sprintf("❌ Nenhuma empresa encontrada com o CNPJ *%s*.\n\nConfira e digite novamente:", FormatCNPJ(cnpj)))
+		return true
+	}
+
+	name := matches[0].CompleteName
+	if name == "" {
+		name = matches[0].Name
+	}
+	e.saveValidatedCNPJ(state.ContactID, cnpj, matches[0].ID, name)
+	state.EntityCNPJ = cnpj
+	state.Step = "ask_ticket_number"
+	e.saveState(conversationID, state)
+	e.sendBotMessage(companyID, conversationID, instanceName, phone,
+		"✅ Empresa identificada!\n\nAgora, digite o *número do ticket* que deseja consultar:")
 	return true
 }
 
-func (e *GLPIFlowEngine) handleAskTicketNumber(companyID, conversationID, instanceName, phone, message string, state *GLPIFlowState) bool {
+// ticketBelongsTo reports whether a ticket is in one of the company's
+// entities or below them.
+func (e *GLPIFlowEngine) ticketBelongsTo(sessionToken string, ticket *GLPITicket, cnpj string) (bool, error) {
+	entities, err := e.glpi.FindEntitiesByCNPJ(sessionToken, cnpj)
+	if err != nil {
+		return false, err
+	}
+	for _, entity := range entities {
+		if entity.ID == ticket.EntityID {
+			return true, nil
+		}
+	}
+	if ticket.EntityID <= 0 || len(entities) == 0 {
+		return false, nil
+	}
+	owner, err := e.glpi.GetEntity(sessionToken, ticket.EntityID)
+	if err != nil {
+		return false, err
+	}
+	for _, entity := range entities {
+		if entity.CompleteName != "" && strings.HasPrefix(owner.CompleteName, entity.CompleteName+" > ") {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+func (e *GLPIFlowEngine) handleAskTicketNumber(companyID, conversationID, contactID, instanceName, phone, message string, state *GLPIFlowState) bool {
 	ticketNum := strings.TrimSpace(message)
 	// Remove # if present
 	ticketNum = strings.TrimPrefix(ticketNum, "#")
@@ -581,7 +801,7 @@ func (e *GLPIFlowEngine) handleAskTicketNumber(companyID, conversationID, instan
 	if err != nil {
 		e.sendBotMessage(companyID, conversationID, instanceName, phone,
 			"❌ Não consegui conectar ao sistema de chamados. Tente novamente mais tarde.")
-		e.CancelFlow(conversationID)
+		e.abandon(companyID, conversationID, state, instanceName, phone)
 		return true
 	}
 	defer e.glpi.KillSession(sessionToken)
@@ -590,6 +810,26 @@ func (e *GLPIFlowEngine) handleAskTicketNumber(companyID, conversationID, instan
 	if err != nil {
 		e.sendBotMessage(companyID, conversationID, instanceName, phone,
 			fmt.Sprintf("❌ Chamado #%d não encontrado. Verifique o número e tente novamente:", ticketID))
+		return true
+	}
+
+	// Ticket numbers are sequential, so anyone can guess another company's.
+	cnpj := state.EntityCNPJ
+	if cnpj == "" {
+		cnpj, _, _, _ = e.loadValidatedCNPJ(contactID)
+	}
+	allowed, err := e.ticketBelongsTo(sessionToken, ticket, cnpj)
+	if err != nil {
+		log.Printf("[GLPI-FLOW] failed to check the owner of ticket %d: %v", ticketID, err)
+		e.sendBotMessage(companyID, conversationID, instanceName, phone,
+			"❌ Não consegui consultar o sistema de chamados. Tente novamente mais tarde.")
+		e.abandon(companyID, conversationID, state, instanceName, phone)
+		return true
+	}
+	if !allowed {
+		log.Printf("[GLPI-FLOW] ticket %d (entity %d) does not belong to the company of conversation %s", ticketID, ticket.EntityID, conversationID)
+		e.sendBotMessage(companyID, conversationID, instanceName, phone,
+			fmt.Sprintf("❌ Chamado #%d não encontrado para a sua empresa. Verifique o número e tente novamente:", ticketID))
 		return true
 	}
 
@@ -645,7 +885,7 @@ func (e *GLPIFlowEngine) sendBotMessage(companyID, conversationID, instanceName,
 		VALUES ($1, $2, $3, 'bot', $4, 'text', $5, 'sent')
 	`, msgID, conversationID, companyID, message, externalID)
 
-	e.db.Exec("UPDATE conversations SET last_message_at = NOW(), last_message_preview = $1 WHERE id = $2", message, conversationID)
+	e.db.Exec("UPDATE conversations SET last_message_at = NOW(), last_message_preview = $1 WHERE id = $2", truncatePreview(message, 100), conversationID)
 
 	e.wsHub.BroadcastToCompany(companyID, "new_message", map[string]interface{}{
 		"id": msgID, "conversation_id": conversationID,
@@ -654,7 +894,7 @@ func (e *GLPIFlowEngine) sendBotMessage(companyID, conversationID, instanceName,
 		"status":      "sent", "created_at": time.Now(),
 	})
 
-	log.Printf("[GLPI-FLOW] Sent message to %s: %s", phone, message[:min(50, len(message))])
+	log.Printf("[GLPI-FLOW] Sent message to %s", phone)
 }
 
 func (e *GLPIFlowEngine) resolveConversationInstance(companyID, conversationID, fallback string) string {
@@ -730,21 +970,6 @@ func (e *GLPIFlowEngine) loadState(conversationID string) *GLPIFlowState {
 		return nil
 	}
 	return &state
-}
-
-func min(a, b int) int {
-	if a < b {
-		return a
-	}
-	return b
-}
-
-func formatCNPJ(cnpj string) string {
-	cnpj = onlyDigits(cnpj)
-	if len(cnpj) != 14 {
-		return cnpj
-	}
-	return fmt.Sprintf("%s.%s.%s/%s-%s", cnpj[0:2], cnpj[2:5], cnpj[5:8], cnpj[8:12], cnpj[12:14])
 }
 
 // resumeBotWhenWaiting continues the parent bot flow once it has been marked

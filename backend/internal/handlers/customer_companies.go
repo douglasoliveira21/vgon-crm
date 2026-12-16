@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"log"
 	"net/http"
-	"regexp"
 	"strings"
 	"time"
 
@@ -46,20 +45,6 @@ type customerCompanyPayload struct {
 	IsActive                  *bool  `json:"is_active"`
 }
 
-var onlyDigits = regexp.MustCompile(`\D`)
-
-func cleanCNPJ(cnpj string) string {
-	return onlyDigits.ReplaceAllString(cnpj, "")
-}
-
-func formatCNPJ(cnpj string) string {
-	d := cleanCNPJ(cnpj)
-	if len(d) != 14 {
-		return cnpj
-	}
-	return fmt.Sprintf("%s.%s.%s/%s-%s", d[0:2], d[2:5], d[5:8], d[8:12], d[12:14])
-}
-
 func ListCustomerCompanies(svc *services.Container) fiber.Handler {
 	return func(c *fiber.Ctx) error {
 		companyID := c.Locals("company_id").(string)
@@ -73,16 +58,16 @@ func ListCustomerCompanies(svc *services.Container) fiber.Handler {
 			WHERE company_id = $1
 		`
 		if search != "" {
-			// cnpj is always stored punctuation-formatted (see formatCNPJ), so a
+			// cnpj is always stored punctuation-formatted (see services.FormatCNPJ), so a
 			// plain ILIKE on the raw search text misses it whenever the user
 			// searches with different punctuation than what's stored (or no
 			// punctuation at all) — making an existing company look like it
 			// doesn't exist, right up until saving reports it as a duplicate.
-			// Also match by digits-only when the search itself contains digits.
-			searchDigits := cleanCNPJ(search)
-			if searchDigits != "" {
-				query += " AND (name ILIKE $2 OR cnpj ILIKE $2 OR trade_name ILIKE $2 OR legal_name ILIKE $2 OR regexp_replace(COALESCE(cnpj, ''), '[^0-9]', '', 'g') LIKE '%' || $3 || '%')"
-				args = append(args, "%"+search+"%", searchDigits)
+			// Also match without any punctuation.
+			searchCNPJ := services.CleanCNPJ(search)
+			if searchCNPJ != "" {
+				query += " AND (name ILIKE $2 OR cnpj ILIKE $2 OR trade_name ILIKE $2 OR legal_name ILIKE $2 OR regexp_replace(UPPER(COALESCE(cnpj, '')), '[^0-9A-Z]', '', 'g') LIKE '%' || $3 || '%')"
+				args = append(args, "%"+search+"%", searchCNPJ)
 			} else {
 				query += " AND (name ILIKE $2 OR cnpj ILIKE $2 OR trade_name ILIKE $2 OR legal_name ILIKE $2)"
 				args = append(args, "%"+search+"%")
@@ -141,7 +126,7 @@ func CreateCustomerCompany(svc *services.Container) fiber.Handler {
 			(id, company_id, name, cnpj, trade_name, legal_name, email, phone, city, state, address,
 			 initial_response_sla_minutes, resolution_sla_minutes, is_active)
 			VALUES ($1,$2,$3,NULLIF($4,''),$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)
-		`, id, companyID, strings.TrimSpace(body.Name), formatCNPJ(body.CNPJ), body.TradeName, body.LegalName,
+		`, id, companyID, strings.TrimSpace(body.Name), services.FormatCNPJ(body.CNPJ), body.TradeName, body.LegalName,
 			body.Email, body.Phone, body.City, strings.ToUpper(body.State), body.Address,
 			body.InitialResponseSLAMinutes, body.ResolutionSLAMinutes, isActive)
 		if err != nil {
@@ -180,7 +165,7 @@ func UpdateCustomerCompany(svc *services.Container) fiber.Handler {
 				city=$7, state=$8, address=$9, initial_response_sla_minutes=$10,
 				resolution_sla_minutes=$11, is_active=$12, updated_at=NOW()
 			WHERE id=$13 AND company_id=$14
-		`, strings.TrimSpace(body.Name), formatCNPJ(body.CNPJ), body.TradeName, body.LegalName, body.Email, body.Phone,
+		`, strings.TrimSpace(body.Name), services.FormatCNPJ(body.CNPJ), body.TradeName, body.LegalName, body.Email, body.Phone,
 			body.City, strings.ToUpper(body.State), body.Address, body.InitialResponseSLAMinutes,
 			body.ResolutionSLAMinutes, isActive, id, companyID)
 		if err != nil {
@@ -206,8 +191,8 @@ func DeleteCustomerCompany(svc *services.Container) fiber.Handler {
 
 func LookupCNPJ(svc *services.Container) fiber.Handler {
 	return func(c *fiber.Ctx) error {
-		cnpj := cleanCNPJ(c.Params("cnpj"))
-		if len(cnpj) != 14 {
+		cnpj := services.CleanCNPJ(c.Params("cnpj"))
+		if !services.IsCNPJ(cnpj) {
 			return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "CNPJ inválido"})
 		}
 		client := http.Client{Timeout: 12 * time.Second}
@@ -217,7 +202,7 @@ func LookupCNPJ(svc *services.Container) fiber.Handler {
 		}
 
 		return c.JSON(fiber.Map{
-			"cnpj":       formatCNPJ(cnpj),
+			"cnpj":       services.FormatCNPJ(cnpj),
 			"name":       coalesceString(data["nome_fantasia"], data["fantasia"], data["razao_social"], data["nome"]),
 			"trade_name": coalesceString(data["nome_fantasia"], data["fantasia"]),
 			"legal_name": coalesceString(data["razao_social"], data["nome"]),

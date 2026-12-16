@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"fmt"
 	"log"
+	"regexp"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -163,13 +164,16 @@ func (s *MessageService) SaveAndSendMessage(companyID, userID string, req *SendT
 		return nil, fmt.Errorf("failed to save message: %w", err)
 	}
 
-	// Update conversation
-	preview := truncatePreview(req.Content, 100)
-	if _, err := s.db.Exec(`
-		UPDATE conversations SET last_message_at = NOW(), last_message_preview = $1, updated_at = NOW()
-		WHERE id = $2 AND company_id = $3
-	`, preview, req.ConversationID, companyID); err != nil {
-		log.Printf("[MESSAGE] failed to update conversation %s preview: %v", req.ConversationID, err)
+	// Update conversation. A note is not part of the talk with the customer, so
+	// it neither becomes the preview nor moves the conversation up the list.
+	if !req.IsPrivate {
+		preview := truncatePreview(req.Content, 100)
+		if _, err := s.db.Exec(`
+			UPDATE conversations SET last_message_at = NOW(), last_message_preview = $1, updated_at = NOW()
+			WHERE id = $2 AND company_id = $3
+		`, preview, req.ConversationID, companyID); err != nil {
+			log.Printf("[MESSAGE] failed to update conversation %s preview: %v", req.ConversationID, err)
+		}
 	}
 
 	msg := &models.Message{
@@ -185,12 +189,55 @@ func (s *MessageService) SaveAndSendMessage(companyID, userID string, req *SendT
 		CreatedAt:      time.Now(),
 	}
 
-	// Broadcast to WebSocket
-	if !req.IsPrivate {
-		s.wsHub.BroadcastToCompany(companyID, websocket.EventNewMessage, msg)
+	// Broadcast to the team. The customer's chat listens to another room.
+	s.wsHub.BroadcastToCompany(companyID, websocket.EventNewMessage, msg)
+	if req.IsPrivate {
+		s.notifyMentions(companyID, userID, req.ConversationID, req.Content)
 	}
 
 	return msg, nil
+}
+
+// notifyMentions alerts the colleagues named as "@Nome" in an internal note.
+func (s *MessageService) notifyMentions(companyID, authorID, conversationID, content string) {
+	if !strings.Contains(content, "@") {
+		return
+	}
+	rows, err := s.db.Query(`
+		SELECT id::text, name FROM users
+		WHERE company_id = $1 AND is_active = true AND COALESCE(name, '') <> ''
+		ORDER BY LENGTH(name) DESC
+	`, companyID)
+	if err != nil {
+		log.Printf("[MESSAGE] failed to list users for mentions: %v", err)
+		return
+	}
+	defer rows.Close()
+
+	author, mentioned := "Um colega", []string{}
+	rest := strings.ToLower(content)
+	for rows.Next() {
+		var id, name string
+		if rows.Scan(&id, &name) != nil {
+			continue
+		}
+		if id == authorID {
+			author = name
+		}
+		// Longest names first, each taken out once found, so "@Ana Paula"
+		// does not also call "Ana".
+		if token := "@" + strings.ToLower(name); strings.Contains(rest, token) {
+			rest = strings.ReplaceAll(rest, token, " ")
+			if id != authorID {
+				mentioned = append(mentioned, id)
+			}
+		}
+	}
+	for _, id := range mentioned {
+		s.wsHub.SendToUser(id, websocket.EventNotification, map[string]interface{}{
+			"conversation_id": conversationID, "title": author + " mencionou você", "content": content,
+		})
+	}
 }
 
 // conversationVisibilityFilter restricts conversations "c" to what the user in
@@ -235,6 +282,13 @@ func (s *MessageService) UnreadCounts(companyID, userID, role string) (mine, una
 }
 
 // GetConversations returns conversations for a company
+// protocolPattern is what ConversationProtocol produces.
+var protocolPattern = regexp.MustCompile(`^[0-9a-fA-F]{8}$`)
+
+func escapeLike(term string) string {
+	return strings.NewReplacer(`\`, `\\`, "%", `\%`, "_", `\_`).Replace(term)
+}
+
 func (s *MessageService) GetConversations(companyID string, status string, assignedTo string, teamID string, channelID string, unassigned bool, limit, offset int, conversationIDs ...string) ([]models.Conversation, error) {
 	if limit == 0 {
 		limit = 50
@@ -275,11 +329,29 @@ func (s *MessageService) GetConversations(companyID string, status string, assig
 		if searchTerm := strings.TrimSpace(conversationIDs[4]); searchTerm != "" {
 			// Escape the LIKE wildcards so searching for "%" or "_" looks for
 			// those characters instead of matching every conversation.
-			escaped := strings.NewReplacer(`\`, `\\`, "%", `\%`, "_", `\_`).Replace(searchTerm)
-			query += fmt.Sprintf(" AND (co.name ILIKE $%d OR co.phone ILIKE $%d OR c.last_message_preview ILIKE $%d)", argIdx, argIdx, argIdx)
+			escaped := escapeLike(searchTerm)
+			match := fmt.Sprintf("co.name ILIKE $%d OR co.phone ILIKE $%d OR c.last_message_preview ILIKE $%d", argIdx, argIdx, argIdx)
 			args = append(args, "%"+escaped+"%")
 			argIdx++
+			if protocol := strings.TrimPrefix(searchTerm, "#"); protocolPattern.MatchString(protocol) {
+				match += fmt.Sprintf(" OR c.id::text LIKE $%d", argIdx)
+				args = append(args, strings.ToLower(protocol)+"%")
+				argIdx++
+			}
+			query += " AND (" + match + ")"
 		}
+	}
+	if len(conversationIDs) > 5 && conversationIDs[5] != "" {
+		query += fmt.Sprintf(` AND EXISTS (
+			SELECT 1 FROM users me
+			JOIN messages m ON m.conversation_id = c.id AND m.sender_type <> 'contact'
+			WHERE me.id = $%d AND (
+				POSITION('@' || LOWER(me.name) IN LOWER(m.content)) > 0
+				OR POSITION('@' || LOWER(split_part(me.email, '@', 1)) IN LOWER(m.content)) > 0
+			)
+		)`, argIdx)
+		args = append(args, conversationIDs[5])
+		argIdx++
 	}
 	visibilityUserID := ""
 	visibilityRole := ""

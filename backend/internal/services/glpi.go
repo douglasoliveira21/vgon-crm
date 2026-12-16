@@ -229,9 +229,9 @@ func (g *GLPIService) GetEntity(sessionToken string, entityID int) (*GLPIEntity,
 }
 
 func (g *GLPIService) FindEntitiesByCNPJ(sessionToken, cnpj string) ([]GLPIEntity, error) {
-	cnpj = onlyDigits(cnpj)
-	if len(cnpj) != 14 {
-		return nil, fmt.Errorf("CNPJ deve conter 14 dígitos")
+	cnpj = CleanCNPJ(cnpj)
+	if !IsCNPJ(cnpj) {
+		return nil, fmt.Errorf("CNPJ deve conter 14 caracteres")
 	}
 
 	options, err := g.listSearchOptions(sessionToken, "Entity")
@@ -247,31 +247,35 @@ func (g *GLPIService) FindEntitiesByCNPJ(sessionToken, cnpj string) ([]GLPIEntit
 		return nil, fmt.Errorf("campo ID da entidade não encontrado nas opções de pesquisa do GLPI")
 	}
 
-	query := url.Values{}
-	query.Set("criteria[0][field]", cnpjField)
-	query.Set("criteria[0][searchtype]", "contains")
-	query.Set("criteria[0][value]", "^"+cnpj+"$")
-	query.Set("forcedisplay[0]", idField)
-	query.Set("forcedisplay[1]", cnpjField)
-	query.Set("range", "0-49")
-	searchURL := g.baseURL + "/search/Entity?" + query.Encode()
-
-	var result glpiSearchResponse
-	if err := g.getJSON(sessionToken, searchURL, &result); err != nil {
-		return nil, fmt.Errorf("falha ao pesquisar CNPJ nas entidades: %w", err)
-	}
-
+	// The search compares text, and some helpdesks store the punctuation.
 	entityIDs := map[int]struct{}{}
-	for _, row := range result.Data {
-		if rawCNPJ, exists := row[cnpjField]; exists && onlyDigits(fmt.Sprint(rawCNPJ)) != cnpj {
-			continue
+	for _, stored := range []string{cnpj, FormatCNPJ(cnpj)} {
+		query := url.Values{}
+		query.Set("criteria[0][field]", cnpjField)
+		query.Set("criteria[0][searchtype]", "contains")
+		query.Set("criteria[0][value]", "^"+stored+"$")
+		query.Set("forcedisplay[0]", idField)
+		query.Set("forcedisplay[1]", cnpjField)
+		query.Set("range", "0-49")
+
+		var result glpiSearchResponse
+		if err := g.getJSON(sessionToken, g.baseURL+"/search/Entity?"+query.Encode(), &result); err != nil {
+			return nil, fmt.Errorf("falha ao pesquisar CNPJ nas entidades: %w", err)
 		}
-		entityID, ok := interfaceToInt(row[idField])
-		if !ok {
-			entityID, ok = interfaceToInt(row["2"])
+		for _, row := range result.Data {
+			if rawCNPJ, exists := row[cnpjField]; exists && CleanCNPJ(fmt.Sprint(rawCNPJ)) != cnpj {
+				continue
+			}
+			entityID, ok := interfaceToInt(row[idField])
+			if !ok {
+				entityID, ok = interfaceToInt(row["2"])
+			}
+			if ok && entityID > 0 {
+				entityIDs[entityID] = struct{}{}
+			}
 		}
-		if ok && entityID > 0 {
-			entityIDs[entityID] = struct{}{}
+		if len(entityIDs) > 0 {
+			break
 		}
 	}
 
@@ -384,8 +388,13 @@ func onlyDigits(value string) string {
 
 // KillSession ends a GLPI session
 func (g *GLPIService) KillSession(sessionToken string) {
-	req, _ := http.NewRequest("GET", g.baseURL+"/killSession", nil)
+	req, err := http.NewRequest("GET", g.baseURL+"/killSession", nil)
+	if err != nil {
+		return
+	}
 	req.Header.Set("App-Token", g.appToken)
 	req.Header.Set("Session-Token", sessionToken)
-	g.client.Do(req)
+	if resp, err := g.client.Do(req); err == nil {
+		resp.Body.Close()
+	}
 }

@@ -72,7 +72,7 @@ func TestFindEntitiesByCNPJValidatesInputAndField(t *testing.T) {
 }
 
 func TestFormatCNPJ(t *testing.T) {
-	if got := formatCNPJ("12345678000199"); got != "12.345.678/0001-99" {
+	if got := FormatCNPJ("12345678000199"); got != "12.345.678/0001-99" {
 		t.Fatalf("formatCNPJ = %q", got)
 	}
 }

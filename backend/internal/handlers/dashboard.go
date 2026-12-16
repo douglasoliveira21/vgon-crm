@@ -95,6 +95,13 @@ func normalizeDashboardPeriod(period string) string {
 	}
 }
 
+// The database runs in UTC, but "today" and the hours shown are Brazil's: the
+// day used to turn at 21:00 and the peak hours were three ahead.
+const (
+	brazilToday = "(date_trunc('day', NOW() AT TIME ZONE 'America/Sao_Paulo') AT TIME ZONE 'America/Sao_Paulo')"
+	brazilHour  = "to_char(date_trunc('hour', created_at)::timestamptz AT TIME ZONE 'America/Sao_Paulo', 'HH24:00')"
+)
+
 func periodSQL(period string) string {
 	switch period {
 	case "7d":
@@ -102,7 +109,7 @@ func periodSQL(period string) string {
 	case "30d":
 		return "NOW() - INTERVAL '30 days'"
 	default:
-		return "date_trunc('day', NOW())"
+		return brazilToday
 	}
 }
 
@@ -113,7 +120,7 @@ func previousPeriodCondition(period string) string {
 	case "30d":
 		return "created_at >= NOW() - INTERVAL '60 days' AND created_at < NOW() - INTERVAL '30 days'"
 	default:
-		return "created_at >= date_trunc('day', NOW()) - INTERVAL '1 day' AND created_at < date_trunc('day', NOW()) - INTERVAL '1 day' + (NOW() - date_trunc('day', NOW()))"
+		return "created_at >= " + brazilToday + " - INTERVAL '1 day' AND created_at < NOW() - INTERVAL '1 day'"
 	}
 }
 
@@ -242,7 +249,7 @@ func fetchPersonalDashboard(db *sql.DB, companyID, userID, channelID, period str
 	}
 
 	peakHours := []fiber.Map{}
-	peakRows, _ := db.Query("SELECT to_char(date_trunc('hour', created_at), 'HH24:00'), COUNT(*) FROM conversations WHERE "+where+" AND created_at >= NOW() - INTERVAL '12 hours' GROUP BY date_trunc('hour', created_at) ORDER BY date_trunc('hour', created_at)", args...)
+	peakRows, _ := db.Query("SELECT "+brazilHour+", COUNT(*) FROM conversations WHERE "+where+" AND created_at >= NOW() - INTERVAL '12 hours' GROUP BY date_trunc('hour', created_at) ORDER BY date_trunc('hour', created_at)", args...)
 	if peakRows != nil {
 		defer peakRows.Close()
 		for peakRows.Next() {
@@ -279,7 +286,9 @@ func fetchPersonalAgentDashboard(db *sql.DB, companyID, userID string) fiber.Map
 }
 
 func fetchPersonalSLAAlerts(db *sql.DB, companyID, userID string) []fiber.Map {
-	rows, _ := db.Query(`SELECT c.id, COALESCE(co.name, co.phone, 'Contato'), COALESCE(ch.name, 'Sem canal'), c.status, EXTRACT(EPOCH FROM (COALESCE(c.first_response_due_at, c.resolution_due_at) - NOW())) FROM conversations c LEFT JOIN contacts co ON co.id = c.contact_id LEFT JOIN channels ch ON ch.id = c.channel_id WHERE c.company_id = $1 AND c.assigned_to = $2 AND c.status IN ('open', 'in_progress', 'pending') AND COALESCE(c.first_response_due_at, c.resolution_due_at) <= NOW() + INTERVAL '30 minutes' ORDER BY 5 LIMIT 8`, companyID, userID)
+	// Once answered, what is left to meet is the resolution deadline.
+	const dueAt = "CASE WHEN c.first_response_at IS NULL AND c.first_response_due_at IS NOT NULL THEN c.first_response_due_at ELSE c.resolution_due_at END"
+	rows, _ := db.Query("SELECT c.id, COALESCE(co.name, co.phone, 'Contato'), COALESCE(ch.name, 'Sem canal'), c.status, EXTRACT(EPOCH FROM ("+dueAt+" - NOW())) FROM conversations c LEFT JOIN contacts co ON co.id = c.contact_id LEFT JOIN channels ch ON ch.id = c.channel_id WHERE c.company_id = $1 AND c.assigned_to = $2 AND c.status IN ('open', 'in_progress', 'pending') AND "+dueAt+" <= NOW() + INTERVAL '30 minutes' ORDER BY 5 LIMIT 8", companyID, userID)
 	items := []fiber.Map{}
 	if rows == nil { return items }
 	defer rows.Close()
@@ -401,7 +410,7 @@ func fetchQueueByChannel(db *sql.DB, companyID, teamID, channelID string) []fibe
 func fetchPeakHours(db *sql.DB, companyID, teamID, channelID string) []fiber.Map {
 	where, args := dashboardConversationFilter(companyID, teamID, channelID, "")
 	rows, err := db.Query(`
-		SELECT to_char(date_trunc('hour', created_at), 'HH24:00') AS hour_label, COUNT(*)
+		SELECT `+brazilHour+` AS hour_label, COUNT(*)
 		FROM conversations
 		WHERE `+where+` AND created_at >= NOW() - INTERVAL '12 hours'
 		GROUP BY date_trunc('hour', created_at)

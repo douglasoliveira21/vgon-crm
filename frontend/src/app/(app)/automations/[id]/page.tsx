@@ -44,6 +44,7 @@ import {
   Copy,
   Settings,
 } from 'lucide-react'
+import { BlockSettings, WeekdayPicker, hasBlockSettings } from './block-settings'
 
 // Node categories and types
 const NODE_CATEGORIES = [
@@ -205,7 +206,7 @@ function getDefaultFlowPriority(triggerType: string): number {
   return 20
 }
 
-const MENU_NODE_TYPES = ['ask_options', 'ask_text', 'ask_question', 'send_buttons', 'wait_response']
+const MENU_NODE_TYPES = ['ask_options', 'ask_text', 'ask_question', 'send_buttons', 'send_list', 'wait_response']
 
 const menuBranchNumber = (label: unknown) => {
   const match = /^op[cç][aã]o\s*(\d+)/i.exec(String(label || '').trim())
@@ -859,6 +860,10 @@ function NodeConfigPanel({
     },
   })
 
+  if (hasBlockSettings(nodeType)) {
+    return <BlockSettings key={node.id} nodeType={nodeType} config={config} users={users} onUpdate={onUpdate} />
+  }
+
   // --- TRIGGER NODES ---
   if (nodeType === 'trigger_inbox_message') {
     const filteredChannels = config.channel_type && config.channel_type !== 'any'
@@ -999,7 +1004,7 @@ function NodeConfigPanel({
             placeholder="Olá {{nome}}, como posso ajudar?"
           />
           <p className="text-xs text-gray-400 mt-1">
-            Variáveis: {'{{nome}}'}, {'{{telefone}}'}, {'{{email}}'}, {'{{empresa}}'}, {'{{atendente}}'}, {'{{protocolo}}'}
+            Variáveis: {'{{nome}}'}, {'{{telefone}}'}, {'{{email}}'}, {'{{empresa}}'}, {'{{atendente}}'}, {'{{protocolo}}'} e as respostas salvas nas perguntas
           </p>
         </div>
       </div>
@@ -1153,13 +1158,17 @@ function NodeConfigPanel({
         </div>
         <div>
           <label className="block text-xs font-medium text-gray-600 mb-1">Valor</label>
-          <input
-            type="text"
-            value={config.value || ''}
-            onChange={(e) => onUpdate({ value: e.target.value })}
-            className="input text-sm"
-            placeholder="Valor para comparar..."
-          />
+          {config.field === 'day_of_week' ? (
+            <WeekdayPicker value={config.value || ''} onChange={(value) => onUpdate({ value })} />
+          ) : (
+            <input
+              type="text"
+              value={config.value || ''}
+              onChange={(e) => onUpdate({ value: e.target.value })}
+              className="input text-sm"
+              placeholder={config.field === 'agent' ? 'E-mail do atendente' : config.field === 'hour' ? 'Hora, de 0 a 23' : 'Valor para comparar...'}
+            />
+          )}
         </div>
         <div className="p-3 bg-yellow-50 rounded-lg text-xs text-yellow-700">
           💡 Conecte duas saídas deste bloco, nesta ordem:<br/>
@@ -1173,17 +1182,6 @@ function NodeConfigPanel({
 
   if (nodeType === 'condition_business_hours') {
     return <BusinessHoursConfig config={config} onUpdate={onUpdate} mode="condition" />
-  }
-
-  if (nodeType === 'condition_business_hours') {
-    return (
-      <div className="p-3 bg-gray-50 rounded-lg text-xs text-gray-600">
-        Verifica automaticamente se está dentro do horário comercial configurado na empresa.
-        <br/><br/>
-        • Saída 1 → Dentro do horário<br/>
-        • Saída 2 → Fora do horário
-      </div>
-    )
   }
 
   // --- ACTION NODES ---
@@ -1466,8 +1464,9 @@ function NodeConfigPanel({
           <br/><br/>
           O bot irá:
           <br/>1. Pedir o número do ticket
-          <br/>2. Buscar o chamado no GLPI
-          <br/>3. Retornar: título, status, data de abertura e última atualização
+          <br/>2. Confirmar o CNPJ da empresa (só na primeira vez)
+          <br/>3. Buscar o chamado no GLPI, somente se for dessa empresa
+          <br/>4. Retornar: título, status, data de abertura e última atualização
         </div>
         <div className="p-2 bg-yellow-50 rounded-lg text-xs text-yellow-700">
           ⚠️ Requer configuração das variáveis GLPI_BASE_URL, GLPI_APP_TOKEN e GLPI_USER_TOKEN no servidor.

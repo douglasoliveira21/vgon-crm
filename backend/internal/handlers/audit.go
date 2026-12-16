@@ -45,10 +45,10 @@ func logAuditEvent(db *sql.DB, c *fiber.Ctx, action, entityType, entityID string
 	entryHash := hashAuditEntry(previousHash.String, id, companyID, userID, action, entityType, entityID, c.IP(), createdAt, rawMetadata)
 	if _, err = tx.Exec(`
 		INSERT INTO audit_logs
-			(id, company_id, user_id, action, entity_type, entity_id, ip_address, user_agent,
+			(id, company_id, user_id, actor_id, action, entity_type, entity_id, ip_address, user_agent,
 			 metadata, previous_hash, entry_hash, created_at)
 		VALUES
-			($1, $2, NULLIF($3, '')::uuid, $4, $5, NULLIF($6, '')::uuid, $7, $8,
+			($1, $2, NULLIF($3, '')::uuid, NULLIF($3, '')::uuid, $4, $5, NULLIF($6, '')::uuid, $7, $8,
 			 $9::jsonb, NULLIF($10, ''), $11, $12)
 	`, id, companyID, userID, action, entityType, entityID, c.IP(), c.Get("User-Agent"),
 		string(rawMetadata), previousHash.String, entryHash, createdAt); err != nil {

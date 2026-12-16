@@ -150,10 +150,11 @@ func (e *BotEngine) repeatMenu(execID string, node BotNode, companyID, conversat
 		return
 	}
 
-	if strings.HasPrefix(getNodeType(node), "ask_") || getNodeType(node) == "send_buttons" {
+	isMenuMessage := getNodeType(node) == "send_buttons" || getNodeType(node) == "send_list"
+	if strings.HasPrefix(getNodeType(node), "ask_") || isMenuMessage {
 		config := getNodeConfig(node)
 		key := "question"
-		if getNodeType(node) == "send_buttons" {
+		if isMenuMessage {
 			key = "message"
 		}
 		if text := firstString(config, key); text != "" {

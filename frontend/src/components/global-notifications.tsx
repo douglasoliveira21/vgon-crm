@@ -1,6 +1,7 @@
 'use client'
 
 import { useEffect, useRef } from 'react'
+import { useRouter } from 'next/navigation'
 import toast from 'react-hot-toast'
 import api from '@/lib/api'
 import wsService from '@/lib/websocket'
@@ -18,6 +19,12 @@ type IncomingMessage = {
 type ConversationInfo = {
   id: string
   assigned_to?: string | null
+}
+
+type TeamNotice = {
+  conversation_id?: string
+  title?: string
+  content?: string
 }
 
 type OperationalAlert = {
@@ -103,6 +110,7 @@ const showOperationalBrowserNotification = (alert: OperationalAlert) => {
 }
 
 export function GlobalNotifications() {
+  const router = useRouter()
   const { isAuthenticated, user } = useAuthStore()
   const seenMessagesRef = useRef<Set<string>>(new Set())
   const conversationsRef = useRef<Map<string, ConversationInfo>>(new Map())
@@ -162,6 +170,35 @@ export function GlobalNotifications() {
     wsService.on('new_message', handleNewMessage)
     return () => wsService.off('new_message', handleNewMessage)
   }, [isAuthenticated, user?.id])
+
+  // Mentions in internal notes and the bot's "notificação interna" block.
+  useEffect(() => {
+    if (!isAuthenticated) return
+
+    const handleNotice = (notice: TeamNotice) => {
+      const href = notice.conversation_id ? `/conversations?conversation=${notice.conversation_id}` : ''
+      toast(
+        (item) => (
+          <button
+            type="button"
+            className="text-left"
+            onClick={() => {
+              toast.dismiss(item.id)
+              if (href) router.push(href)
+            }}
+          >
+            <strong className="block text-sm">{notice.title || 'Aviso'}</strong>
+            <span className="text-sm">{notice.content}</span>
+          </button>
+        ),
+        { duration: 10000, icon: '🔔' }
+      )
+      playNotificationSound()
+    }
+
+    wsService.on('notification', handleNotice)
+    return () => wsService.off('notification', handleNotice)
+  }, [isAuthenticated, router])
 
   useEffect(() => {
     if (!isAuthenticated) return

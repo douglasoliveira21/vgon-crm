@@ -152,30 +152,25 @@ export default function Sidebar() {
     queryKey: ['sidebar-counters', user?.id, user?.name, user?.email],
     queryFn: async () => {
       const status = 'open,in_progress,pending'
-      const [mineRes, unassignedRes, allRes, teamsRes] = await Promise.all([
+      const [mineRes, unassignedRes, allRes, mentionsRes, teamsRes] = await Promise.all([
         api.get('/conversations', { params: { assigned_to: user!.id, status, limit: 200 } }),
         api.get('/conversations', { params: { unassigned: 'true', status, limit: 200 } }),
         api.get('/conversations', { params: { status, limit: 200 } }),
+        api.get('/conversations', { params: { mentions: 'true', status, limit: 200 } }),
         api.get('/teams'),
       ])
 
       const mine = (mineRes.data.conversations || []) as SidebarConversation[]
       const unassigned = (unassignedRes.data.conversations || []) as SidebarConversation[]
       const all = (allRes.data.conversations || []) as SidebarConversation[]
-      const userTokens = [user?.name, user?.email?.split('@')[0]]
-        .filter(Boolean)
-        .map((value) => `@${String(value).toLowerCase()}`)
-      const mentions = all.filter((conversation) => {
-        const preview = (conversation.last_message_preview || '').toLowerCase()
-        return userTokens.some((token) => preview.includes(token))
-      })
-
       return {
         conversationCounts: {
           mine: countUnread(mine),
           unassigned: countUnread(unassigned),
           all: countUnread(all),
-          mentions: countUnread(mentions),
+          // Notes are not unread messages: count the open conversations where
+          // a colleague called this user.
+          mentions: (mentionsRes.data.conversations || []).length,
         },
         teams: (teamsRes.data.teams || []).filter((team: SidebarTeam) => team.is_active !== false) as SidebarTeam[],
       }
@@ -347,7 +342,7 @@ export default function Sidebar() {
                   <SubMenuLink href="/conversations?view=mine" label="Minhas" count={conversationCounts.mine} />
                   <SubMenuLink href="/conversations?view=unassigned" label="Nao atribuidas" count={conversationCounts.unassigned} />
                   <SubMenuLink href="/conversations?view=all" label="Todas" count={conversationCounts.all} />
-                  <SubMenuLink href="/conversations?mentions=true" label="Mencoes" count={conversationCounts.mentions} icon={<AtSign size={13} />} />
+                  <SubMenuLink href="/conversations?mentions=true" label="Menções" count={conversationCounts.mentions} icon={<AtSign size={13} />} />
                 </div>
               )}
 

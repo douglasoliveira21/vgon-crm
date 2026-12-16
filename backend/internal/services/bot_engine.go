@@ -19,6 +19,7 @@ import (
 	"github.com/evocrm/backend/internal/safe"
 	"github.com/evocrm/backend/internal/websocket"
 	"github.com/google/uuid"
+	"github.com/lib/pq"
 )
 
 type BotEngine struct {
@@ -26,6 +27,9 @@ type BotEngine struct {
 	wsHub    *websocket.Hub
 	evo      *EvolutionService
 	glpiFlow *GLPIFlowEngine
+	// PublicMediaURL signs a link to an uploaded file; set with the routes,
+	// which own the signature.
+	PublicMediaURL func(string) string
 	jobs     *JobQueue
 }
 
@@ -340,7 +344,7 @@ func normalizeTriggerType(triggerType string) string {
 
 func nodeWaitsForResponse(node BotNode) bool {
 	switch getNodeType(node) {
-	case "ask_question", "ask_text", "ask_options", "ask_email", "ask_phone", "buttons", "send_buttons", "list_options", "wait_response":
+	case "ask_question", "ask_text", "ask_options", "ask_email", "ask_phone", "buttons", "send_buttons", "send_list", "list_options", "wait_response":
 		return true
 	default:
 		return false
@@ -799,16 +803,7 @@ func (e *BotEngine) TriggerBot(companyID, conversationID, contactID, channelID, 
 			if keywordsValue == "" {
 				keywordsValue = getTriggerConfigString(nodes, "trigger_keyword", "keywords")
 			}
-			if keywordsValue != "" {
-				keywords := strings.Split(keywordsValue, ",")
-				msgLower := strings.ToLower(message)
-				for _, kw := range keywords {
-					if strings.Contains(msgLower, strings.TrimSpace(strings.ToLower(kw))) {
-						shouldTrigger = true
-						break
-					}
-				}
-			}
+			shouldTrigger = keywordsMatch(keywordsValue, message)
 
 		case "off_hours", "trigger_off_hours":
 			startTime := getTriggerConfigString(nodes, "trigger_off_hours", "start_time")
@@ -818,8 +813,11 @@ func (e *BotEngine) TriggerBot(companyID, conversationID, contactID, channelID, 
 		case "trigger_inbox_message":
 			shouldTrigger = triggerMatchesChannel(nodes, channelID)
 
-		case "tag_added", "trigger_tag_added":
-			shouldTrigger = false
+		case "trigger_contact_created":
+			shouldTrigger = e.isFirstMessageOfContact(companyID, contactID)
+
+		case "trigger_campaign_replied":
+			shouldTrigger = e.campaignReplyMatches(nodes, contactID)
 		}
 
 		if shouldTrigger {
@@ -846,65 +844,7 @@ func (e *BotEngine) TriggerBot(companyID, conversationID, contactID, channelID, 
 // Bot-driven closes (the action_close_conversation node) update the conversation
 // directly and do NOT pass through here, which avoids re-trigger loops.
 func (e *BotEngine) TriggerConversationClosed(companyID, conversationID string) {
-	var contactID, channelID, phone, instanceName string
-	err := e.db.QueryRow(`
-		SELECT COALESCE(c.contact_id::text, ''),
-		       COALESCE(c.channel_id::text, ''),
-		       COALESCE(ct.phone, ''),
-		       COALESCE(wi.instance_name, '')
-		FROM conversations c
-		LEFT JOIN contacts ct ON ct.id = c.contact_id
-		LEFT JOIN whatsapp_instances wi ON wi.channel_id = c.channel_id AND wi.company_id = c.company_id
-		WHERE c.id = $1 AND c.company_id = $2
-	`, conversationID, companyID).Scan(&contactID, &channelID, &phone, &instanceName)
-	if err != nil {
-		log.Printf("[BOT] Could not load conversation %s for closing flow: %v", conversationID, err)
-		return
-	}
-
-	rows, err := e.db.Query(`
-		SELECT flow.id, COALESCE(published.trigger_type, flow.trigger_type),
-		       COALESCE(published.nodes, flow.nodes), COALESCE(published.edges, flow.edges),
-		       COALESCE(published.priority, flow.priority),
-		       COALESCE(published.stop_on_match, flow.stop_on_match)
-		FROM bot_flows flow
-		LEFT JOIN bot_flow_versions published
-		  ON published.flow_id = flow.id AND published.version = flow.published_version
-		WHERE flow.company_id = $1 AND flow.is_active = true
-			AND COALESCE(published.trigger_type, flow.trigger_type) IN ('conversation_closed', 'trigger_conversation_closed')
-		ORDER BY COALESCE(published.priority, flow.priority) DESC, flow.created_at ASC
-	`, companyID)
-	if err != nil {
-		log.Printf("[BOT] Failed to query closing flows for company %s: %v", companyID, err)
-		return
-	}
-	defer rows.Close()
-
-	for rows.Next() {
-		var flowID, triggerType string
-		var priority int
-		var stopOnMatch bool
-		var nodesJSON, edgesJSON json.RawMessage
-		if err := rows.Scan(&flowID, &triggerType, &nodesJSON, &edgesJSON, &priority, &stopOnMatch); err != nil {
-			continue
-		}
-		nodes, err := parseBotNodes(nodesJSON)
-		if err != nil || len(nodes) == 0 {
-			continue
-		}
-		if !e.reserveExecution(flowID, conversationID, contactID) {
-			continue
-		}
-		log.Printf("[BOT] Triggering closing flow %s (%s) priority %d for conversation %s", flowID, triggerType, priority, conversationID)
-		e.enqueueFlow(botFlowJobPayload{
-			FlowID: flowID, TriggerType: triggerType, CompanyID: companyID,
-			ConversationID: conversationID, ContactID: contactID, InstanceName: instanceName,
-			Phone: phone, Nodes: nodesJSON, Edges: edgesJSON,
-		})
-		if stopOnMatch {
-			return
-		}
-	}
+	e.startFlowsFor(companyID, conversationID, []string{"conversation_closed", "trigger_conversation_closed"}, nil)
 }
 
 func (e *BotEngine) StartClientInactivityMonitor() {
@@ -1354,6 +1294,7 @@ func (e *BotEngine) resumeWaitingExecution(companyID, conversationID, contactID,
 		// Two messages arrived together and the other one already answered.
 		return true
 	}
+	e.saveAnswer(execID, waitingNode, message)
 
 	instanceName = e.resolveConversationInstance(companyID, executionConversationID, instanceName)
 	e.enqueueFlow(botFlowJobPayload{
@@ -1650,8 +1591,31 @@ func (e *BotEngine) evaluateCondition(node BotNode, companyID, conversationID, c
 	field := getStringValue(config["field"])
 	operator := getStringValue(config["operator"])
 	expected := getStringValue(config["value"])
+	switch nodeType {
+	case "condition_tag":
+		field = "contact_tag"
+		if expected == "" {
+			expected = getStringValue(config["tag_name"])
+		}
+		if operator == "" {
+			operator = "equals"
+		}
+	case "condition_contact_field":
+		field = safeContactField(getStringValue(config["contact_field"]))
+	}
 	if operator == "" {
 		operator = "contains"
+	}
+
+	if field == "contact_tag" || field == "day_of_week" {
+		result := false
+		if field == "day_of_week" {
+			result = weekdayMatches(businessNow().Weekday(), expected, operator)
+		} else {
+			result = compareAny(e.contactTags(companyID, contactID), expected, operator)
+		}
+		log.Printf("[BOT][COND] node %s field=%q operator=%q expected=%q -> %v", node.ID, field, operator, expected, result)
+		return &result
 	}
 
 	actual := ""
@@ -1660,13 +1624,6 @@ func (e *BotEngine) evaluateCondition(node BotNode, companyID, conversationID, c
 		actual = incomingMessage
 	case "contact_name":
 		e.db.QueryRow("SELECT COALESCE(name, '') FROM contacts WHERE id = $1 AND company_id = $2", contactID, companyID).Scan(&actual)
-	case "contact_tag":
-		e.db.QueryRow(`
-			SELECT COALESCE(string_agg(t.name, ','), '')
-			FROM contact_tags ct
-			JOIN tags t ON t.id = ct.tag_id
-			WHERE ct.contact_id = $1 AND t.company_id = $2
-		`, contactID, companyID).Scan(&actual)
 	case "channel":
 		e.db.QueryRow(`
 			SELECT COALESCE(ch.name, '')
@@ -1688,21 +1645,17 @@ func (e *BotEngine) evaluateCondition(node BotNode, companyID, conversationID, c
 			LEFT JOIN users u ON u.id = c.assigned_to
 			WHERE c.id = $1 AND c.company_id = $2
 		`, conversationID, companyID).Scan(&actual)
-	case "day_of_week":
-		actual = strings.ToLower(businessNow().Weekday().String())
+	case "funnel_stage":
+		e.db.QueryRow(`
+			SELECT s.name FROM deals d JOIN funnel_stages s ON s.id = d.stage_id
+			WHERE d.contact_id = $1 AND d.company_id = $2
+			ORDER BY (COALESCE(d.status, 'open') = 'open') DESC, d.updated_at DESC
+			LIMIT 1
+		`, contactID, companyID).Scan(&actual)
 	case "hour":
 		actual = fmt.Sprintf("%02d", businessNow().Hour())
 	case "custom_variable":
-		variableName, _ := config["variable_name"].(string)
-		if variableName != "" {
-			e.db.QueryRow(`
-				SELECT COALESCE(context ->> $1, '')
-				FROM bot_executions
-				WHERE conversation_id = $2 AND status = 'running'
-				ORDER BY started_at DESC
-				LIMIT 1
-			`, variableName, conversationID).Scan(&actual)
-		}
+		actual = e.savedAnswers(conversationID)[variableName(getStringValue(config["variable_name"]))]
 	default:
 		e.db.QueryRow(fmt.Sprintf("SELECT COALESCE(%s, '') FROM contacts WHERE id = $1 AND company_id = $2", safeContactField(field)), contactID, companyID).Scan(&actual)
 	}
@@ -1710,6 +1663,19 @@ func (e *BotEngine) evaluateCondition(node BotNode, companyID, conversationID, c
 	result := compareCondition(actual, expected, operator)
 	log.Printf("[BOT][COND] node %s field=%q operator=%q expected=%q actual=%q -> %v", node.ID, field, operator, expected, actual, result)
 	return &result
+}
+
+func (e *BotEngine) contactTags(companyID, contactID string) []string {
+	var tags []string
+	if err := e.db.QueryRow(`
+		SELECT COALESCE(array_agg(t.name::text), '{}')
+		FROM contact_tags ct
+		JOIN tags t ON t.id = ct.tag_id
+		WHERE ct.contact_id = $1 AND t.company_id = $2
+	`, contactID, companyID).Scan(pq.Array(&tags)); err != nil {
+		log.Printf("[BOT] Failed to read tags of contact %s: %v", contactID, err)
+	}
+	return tags
 }
 
 func safeContactField(field string) string {
@@ -1864,8 +1830,12 @@ func (e *BotEngine) executeNode(node BotNode, companyID, conversationID, contact
 		node.Data["contact_field"] = field
 		node.Data["contact_value"] = value
 		return e.nodeUpdateContact(node, companyID, conversationID, contactID, phone)
-	case "action_change_funnel", "action_create_deal", "action_send_notification":
-		return e.nodeInternalNote(node, companyID, conversationID, nodeType)
+	case "action_change_funnel":
+		return e.nodeChangeFunnel(config, companyID, conversationID, contactID)
+	case "action_create_deal":
+		return e.nodeCreateDeal(config, companyID, conversationID, contactID, phone)
+	case "action_send_notification":
+		return e.nodeSendNotification(config, companyID, conversationID, phone)
 	case "call_webhook", "action_webhook":
 		return e.nodeCallWebhook(node, companyID, conversationID, contactID)
 	case "glpi_open_ticket":
@@ -1926,7 +1896,7 @@ func (e *BotEngine) nodeSendMedia(config map[string]interface{}, companyID, conv
 		return fmt.Errorf("cannot send bot media: instanceName='%s' phone='%s'", instanceName, phone)
 	}
 
-	externalID, err := e.evo.SendMediaMessage(instanceName, phone, mediaType, mediaURL, e.replaceVariables(caption, companyID, conversationID, phone), fileName)
+	externalID, err := e.evo.SendMediaMessage(instanceName, phone, mediaType, e.mediaLink(mediaURL), e.replaceVariables(caption, companyID, conversationID, phone), fileName)
 	if err != nil {
 		return err
 	}
@@ -1952,7 +1922,7 @@ func (e *BotEngine) nodeSendAudio(config map[string]interface{}, companyID, conv
 		return fmt.Errorf("cannot send bot audio: instanceName='%s' phone='%s'", instanceName, phone)
 	}
 
-	externalID, err := e.evo.SendAudioMessage(instanceName, phone, audioURL)
+	externalID, err := e.evo.SendAudioMessage(instanceName, phone, e.mediaLink(audioURL))
 	if err != nil {
 		return err
 	}
@@ -2004,7 +1974,7 @@ func (e *BotEngine) saveBotMessage(companyID, conversationID, content, messageTy
 	if preview == "" {
 		preview = "[" + messageType + "]"
 	}
-	e.db.Exec("UPDATE conversations SET last_message_at = NOW(), last_message_preview = $1, updated_at = NOW() WHERE id = $2", preview, conversationID)
+	e.db.Exec("UPDATE conversations SET last_message_at = NOW(), last_message_preview = $1, updated_at = NOW() WHERE id = $2", truncatePreview(preview, 100), conversationID)
 
 	e.wsHub.BroadcastToCompany(companyID, "new_message", map[string]interface{}{
 		"id": msgID, "conversation_id": conversationID,
@@ -2060,25 +2030,6 @@ func firstString(config map[string]interface{}, keys ...string) string {
 	return ""
 }
 
-func (e *BotEngine) replaceVariables(text, companyID, conversationID, phone string) string {
-	var contactName, contactPhone, contactEmail, contactCompany string
-	e.db.QueryRow(`
-		SELECT COALESCE(co.name, ''), COALESCE(co.phone, ''), COALESCE(co.email, ''), COALESCE(co.company_name, '')
-		FROM conversations c JOIN contacts co ON c.contact_id = co.id WHERE c.id = $1
-	`, conversationID).Scan(&contactName, &contactPhone, &contactEmail, &contactCompany)
-
-	if contactName == "" {
-		contactName = phone
-	}
-
-	text = strings.ReplaceAll(text, "{{nome}}", contactName)
-	text = strings.ReplaceAll(text, "{{telefone}}", contactPhone)
-	text = strings.ReplaceAll(text, "{{email}}", contactEmail)
-	text = strings.ReplaceAll(text, "{{empresa}}", contactCompany)
-	text = strings.ReplaceAll(text, "{{data_atual}}", time.Now().Format("02/01/2006"))
-	return text
-}
-
 func (e *BotEngine) nodeAskQuestion(node BotNode, companyID, conversationID, instanceName, phone string) error {
 	question, _ := node.Data["question"].(string)
 	if question == "" {
@@ -2095,6 +2046,7 @@ func (e *BotEngine) nodeAskQuestion(node BotNode, companyID, conversationID, ins
 			}
 		}
 	}
+	message = e.replaceVariables(message, companyID, conversationID, phone)
 
 	// For webchat conversations, just save the message (delivered via WebSocket)
 	if instanceName == "" || phone == "" {
@@ -2262,11 +2214,6 @@ func (e *BotEngine) nodeUpdateContact(node BotNode, companyID, conversationID, c
 	return err
 }
 
-func (e *BotEngine) nodeInternalNote(node BotNode, companyID, conversationID, nodeType string) error {
-	content := fmt.Sprintf("Automacao executou bloco %s. Configure os campos especificos deste bloco para acao completa.", nodeType)
-	return e.addBotExecutionNote(companyID, conversationID, content)
-}
-
 func (e *BotEngine) addBotExecutionNote(companyID, conversationID, content string) error {
 	msgID := uuid.New().String()
 	_, err := e.db.Exec(`
@@ -2314,6 +2261,13 @@ func (e *BotEngine) nodeCallWebhook(node BotNode, companyID, conversationID, con
 		"node_id":         node.ID,
 		"node_type":       getNodeType(node),
 		"config":          config,
+		"variables":       e.savedAnswers(conversationID),
+		"contact": map[string]string{
+			"name":    e.replaceVariables("{{nome}}", companyID, conversationID, ""),
+			"phone":   e.replaceVariables("{{telefone}}", companyID, conversationID, ""),
+			"email":   e.replaceVariables("{{email}}", companyID, conversationID, ""),
+			"company": e.replaceVariables("{{empresa}}", companyID, conversationID, ""),
+		},
 	}
 
 	var body io.Reader

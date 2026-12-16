@@ -7,6 +7,7 @@ import (
 	"database/sql"
 	"encoding/base64"
 	"encoding/json"
+	"log"
 	"fmt"
 	"net/url"
 	"strings"
@@ -86,9 +87,9 @@ func UpsertContactChannelConsent(svc *services.Container) fiber.Handler {
 			INSERT INTO contact_channel_consents
 				(id, company_id, contact_id, channel, purpose, status, source, consent_text,
 				 proof, given_at, revoked_at, updated_by)
-			SELECT $1, $2, id, $4, $5, $6, NULLIF($7, ''), NULLIF($8, ''), $9::jsonb,
-			       CASE WHEN $6 = 'granted' THEN NOW() END,
-			       CASE WHEN $6 IN ('revoked', 'denied', 'opted_out') THEN NOW() END,
+			SELECT $1, $2, id, $4, $5, $6::text, NULLIF($7, ''), NULLIF($8, ''), $9::jsonb,
+			       CASE WHEN $6::text = 'granted' THEN NOW() END,
+			       CASE WHEN $6::text IN ('revoked', 'denied', 'opted_out') THEN NOW() END,
 			       NULLIF($10, '')::uuid
 			FROM contacts WHERE id = $3 AND company_id = $2
 			ON CONFLICT (contact_id, channel, purpose) DO UPDATE SET
@@ -101,6 +102,7 @@ func UpsertContactChannelConsent(svc *services.Container) fiber.Handler {
 		`, uuid.New().String(), companyID, contactID, body.Channel, body.Purpose, body.Status,
 			body.Source, body.ConsentText, proof, userID)
 		if err != nil {
+			log.Printf("[PRIVACY] failed to save channel consent: %v", err)
 			return c.Status(500).JSON(fiber.Map{"error": "Erro ao salvar consentimento"})
 		}
 		if affected, _ := result.RowsAffected(); affected == 0 {
@@ -268,13 +270,14 @@ func UpdateDataSubjectRequest(svc *services.Container) fiber.Handler {
 			return c.Status(400).JSON(fiber.Map{"error": "Status inválido"})
 		}
 		result, err := svc.DB.Exec(`
-			UPDATE data_subject_requests SET status = $1, notes = NULLIF($2, ''),
+			UPDATE data_subject_requests SET status = $1::text, notes = COALESCE(NULLIF($2, ''), notes),
 				assigned_to = COALESCE(NULLIF($3, '')::uuid, NULLIF($4, '')::uuid),
-				completed_at = CASE WHEN $1 IN ('completed', 'rejected') THEN NOW() ELSE NULL END,
+				completed_at = CASE WHEN $1::text IN ('completed', 'rejected') THEN NOW() ELSE NULL END,
 				updated_at = NOW()
 			WHERE id = $5 AND company_id = $6
 		`, body.Status, body.Notes, body.AssignedTo, userID, c.Params("id"), companyID)
 		if err != nil {
+			log.Printf("[PRIVACY] failed to update request: %v", err)
 			return c.Status(500).JSON(fiber.Map{"error": "Erro ao atualizar solicitação"})
 		}
 		if affected, _ := result.RowsAffected(); affected == 0 {
@@ -395,6 +398,11 @@ func runRetentionPolicy(ctx context.Context, db *sql.DB, companyID string) error
 			phone = NULL,
 			email = NULL,
 			company_name = NULL,
+			customer_company_id = NULL,
+			glpi_cnpj = NULL,
+			glpi_entity_id = NULL,
+			glpi_entity_name = NULL,
+			glpi_validated_at = NULL,
 			position = NULL,
 			city = NULL,
 			state = NULL,

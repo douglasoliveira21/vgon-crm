@@ -50,7 +50,11 @@ export default function AuditLogsPage() {
   const verifyIntegrity = async () => {
     try {
       const response = await api.get('/audit-logs/verify')
-      toast.success(`Auditoria íntegra: ${response.data.checked || 0} registros verificados`)
+      const unverifiable = response.data.unverifiable || 0
+      toast.success(
+        `Auditoria íntegra: ${response.data.checked || 0} registros verificados` +
+          (unverifiable ? `. ${unverifiable} de usuários já excluídos não puderam ser conferidos` : '')
+      )
     } catch (error: any) {
       toast.error(error.response?.data?.message || 'A cadeia de auditoria não está íntegra')
     }

@@ -81,7 +81,7 @@ export default function PrivacyPage() {
 
   const completeRequest = async (request: PrivacyRequest) => {
     try {
-      await api.put(`/privacy/requests/${request.id}`, { status: 'completed', notes: 'Atendimento concluído' })
+      await api.put(`/privacy/requests/${request.id}`, { status: 'completed' })
       toast.success('Solicitação concluída')
       await loadData()
     } catch (error: any) {

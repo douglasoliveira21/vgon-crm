@@ -1050,6 +1050,8 @@ func (s *EvolutionService) handleMessageUpsert(instanceName string, event map[st
 		"last_message_at":      time.Now(),
 	})
 
+	s.markCampaignReply(instance.CompanyID, contactID)
+
 	// Trigger bot if applicable (only for contact messages)
 	if s.glpiFlow != nil {
 		glpiConversationID := s.glpiFlow.ActiveConversationForMessage(instance.CompanyID, conversationID, contactID)
@@ -1212,7 +1214,7 @@ func (s *EvolutionService) updateCampaignMessageStatus(externalID, status string
 				) THEN NOW()
 				ELSE read_at
 			END
-		WHERE cc.id = $1 AND cc.status <> 'failed'
+		WHERE cc.id = $1 AND cc.status NOT IN ('failed', 'replied')
 	`, campaignContactID)
 
 	s.refreshCampaignCounters(campaignID)

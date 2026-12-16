@@ -40,21 +40,29 @@ export default function OperationsPage() {
   } = useQuery({
     queryKey: ['admin-operations'],
     queryFn: async () => {
-      const [healthRes, incidentsRes, sessionsRes, securityRes, readinessRes, jobsRes] = await Promise.all([
-        api.get('/admin/health'),
-        api.get('/admin/incidents'),
-        api.get('/admin/sessions'),
-        api.get('/admin/security'),
-        api.get('/health/ready'),
-        api.get('/admin/jobs/dead-letter'),
+      // One part failing must not hide the others: this page matters most
+      // when something is down. /health/ready answers 503 in that case.
+      let failed = 0
+      const read = (path: string) =>
+        api.get(path, { validateStatus: (status) => status < 300 || (path === '/health/ready' && status === 503) })
+          .then((response) => response.data)
+          .catch(() => { failed++; return null })
+      const [tenants, incidentList, sessionList, securityInfo, readiness, jobs] = await Promise.all([
+        read('/admin/health'),
+        read('/admin/incidents'),
+        read('/admin/sessions'),
+        read('/admin/security'),
+        read('/health/ready'),
+        read('/admin/jobs/dead-letter'),
       ])
+      if (failed) toast.error(`${failed} parte(s) desta tela não puderam ser carregadas`)
       return {
-        health: healthRes.data.tenants || [],
-        incidents: incidentsRes.data.incidents || [],
-        sessions: sessionsRes.data.sessions || [],
-        security: securityRes.data,
-        platformReadiness: readinessRes.data,
-        failedJobs: jobsRes.data.jobs || [],
+        health: tenants?.tenants || [],
+        incidents: incidentList?.incidents || [],
+        sessions: sessionList?.sessions || [],
+        security: securityInfo,
+        platformReadiness: readiness,
+        failedJobs: jobs?.jobs || [],
       } as OperationsData
     },
   })

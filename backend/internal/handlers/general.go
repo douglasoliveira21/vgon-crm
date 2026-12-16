@@ -654,6 +654,8 @@ func CreateDeal(svc *services.Container) fiber.Handler {
 			return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": err.Error()})
 		}
 
+		safe.Go("bot-funnel-stage", func() { svc.Bot.TriggerFunnelStage(companyID, id) })
+
 		return c.Status(fiber.StatusCreated).JSON(fiber.Map{"id": id})
 	}
 }
@@ -709,28 +711,12 @@ func MoveDealStage(svc *services.Container) fiber.Handler {
 			return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "Etapa inválida"})
 		}
 
-		// The stage decides the outcome: sales metrics read the deal's status,
-		// which nothing updated when it was dragged to the "won" column. Going
-		// back to an ordinary stage reopens it.
-		if _, err := svc.DB.Exec(`
-			UPDATE deals d SET stage_id = target.id, status = next.status,
-				won_at = CASE WHEN next.status = 'won' THEN COALESCE(d.won_at, NOW()) END,
-				lost_at = CASE WHEN next.status = 'lost' THEN COALESCE(d.lost_at, NOW()) END,
-				loss_reason = CASE WHEN next.status = 'lost' THEN d.loss_reason END,
-				updated_at = NOW()
-			FROM funnel_stages target, deals moved
-			LEFT JOIN funnel_stages origin ON origin.id = moved.stage_id
-			CROSS JOIN LATERAL (
-				SELECT CASE WHEN t.is_won THEN 'won' WHEN t.is_lost THEN 'lost'
-					WHEN origin.is_won OR origin.is_lost THEN 'open'
-					ELSE COALESCE(moved.status, 'open') END AS status
-				FROM funnel_stages t WHERE t.id = $1
-			) next
-			WHERE target.id = $1 AND moved.id = d.id AND d.id = $2 AND d.company_id = $3
-		`, body.StageID, dealID, companyID); err != nil {
+		if err := services.MoveDeal(svc.DB, companyID, dealID, body.StageID); err != nil {
 			log.Printf("[DEALS] failed to move deal %s: %v", dealID, err)
 			return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "Failed to move deal"})
 		}
+
+		safe.Go("bot-funnel-stage", func() { svc.Bot.TriggerFunnelStage(companyID, dealID) })
 
 		return c.JSON(fiber.Map{"message": "Deal moved"})
 	}
@@ -739,6 +725,24 @@ func MoveDealStage(svc *services.Container) fiber.Handler {
 // ============================================
 // BOT FLOWS
 // ============================================
+
+// UploadBotMedia stores a file sent by a bot block.
+func UploadBotMedia(svc *services.Container) fiber.Handler {
+	return func(c *fiber.Ctx) error {
+		var body struct {
+			MediaBase64 string `json:"media_base64"`
+			FileName    string `json:"file_name"`
+		}
+		if err := c.BodyParser(&body); err != nil || body.MediaBase64 == "" {
+			return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "Selecione um arquivo"})
+		}
+		savedName, fileType, err := saveWidgetUpload(body.MediaBase64, body.FileName, svc.Config.ClamAVAddr)
+		if err != nil {
+			return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": err.Error()})
+		}
+		return c.Status(fiber.StatusCreated).JSON(fiber.Map{"url": "/uploads/" + savedName, "type": fileType})
+	}
+}
 
 func GetBotFlows(svc *services.Container) fiber.Handler {
 	return func(c *fiber.Ctx) error {

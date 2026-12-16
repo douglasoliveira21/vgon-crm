@@ -8,6 +8,7 @@ import (
 	"log"
 	"time"
 
+	"github.com/evocrm/backend/internal/safe"
 	"github.com/evocrm/backend/internal/services"
 	"github.com/gofiber/fiber/v2"
 	"github.com/google/uuid"
@@ -328,9 +329,20 @@ func UpdateContact(svc *services.Container) fiber.Handler {
 					uniqueTagIDs = append(uniqueTagIDs, tagID)
 				}
 			}
+			previous := map[string]bool{}
+			for _, tag := range contact.Tags {
+				previous[tag.ID] = true
+			}
 			if err := svc.Contact.ReplaceContactTags(contactID, companyID, uniqueTagIDs); err != nil {
 				return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": err.Error()})
 			}
+			safe.Go("bot-tag-added", func() {
+				for _, tagID := range uniqueTagIDs {
+					if !previous[tagID] {
+						svc.Bot.TriggerTagAdded(companyID, contactID, tagID)
+					}
+				}
+			})
 			contact, err = svc.Contact.GetContactByID(contactID, companyID)
 			if err != nil {
 				return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": err.Error()})
@@ -506,6 +518,8 @@ func AddContactTag(svc *services.Container) fiber.Handler {
 		if err := svc.Contact.AddTagToContact(contactID, body.TagID, companyID); err != nil {
 			return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": err.Error()})
 		}
+
+		safe.Go("bot-tag-added", func() { svc.Bot.TriggerTagAdded(companyID, contactID, body.TagID) })
 
 		return c.JSON(fiber.Map{"message": "Tag added"})
 	}

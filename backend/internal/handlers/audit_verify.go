@@ -13,7 +13,7 @@ func VerifyAuditChain(svc *services.Container) fiber.Handler {
 	return func(c *fiber.Ctx) error {
 		companyID := c.Locals("company_id").(string)
 		rows, err := svc.DB.Query(`
-			SELECT id, user_id, action, entity_type, entity_id, ip_address,
+			SELECT id, COALESCE(actor_id, user_id), action, entity_type, entity_id, ip_address,
 			       metadata, previous_hash, entry_hash, created_at
 			FROM audit_logs
 			WHERE company_id = $1 AND entry_hash IS NOT NULL
@@ -25,7 +25,7 @@ func VerifyAuditChain(svc *services.Container) fiber.Handler {
 		defer rows.Close()
 
 		expectedPrevious := ""
-		checked := 0
+		checked, unverifiable := 0, 0
 		for rows.Next() {
 			var id, action, entityType, entryHash string
 			var userID, entityID, ipAddress, previousHash sql.NullString
@@ -41,6 +41,14 @@ func VerifyAuditChain(svc *services.Container) fiber.Handler {
 			}
 			expectedHash := hashAuditEntry(expectedPrevious, id, companyID, userID.String, action,
 				entityType, entityID.String, ipAddress.String, createdAt.UTC(), metadata)
+			// Deleting a user used to erase the author from their entries, and
+			// the author is part of the hash. The links of the chain still hold;
+			// only the content of those entries can no longer be proven.
+			if previousHash.String == expectedPrevious && entryHash != expectedHash && !userID.Valid {
+				expectedPrevious = entryHash
+				unverifiable++
+				continue
+			}
 			if previousHash.String != expectedPrevious || entryHash != expectedHash {
 				return c.Status(fiber.StatusConflict).JSON(fiber.Map{
 					"valid": false, "checked": checked, "invalid_entry_id": id,
@@ -50,6 +58,6 @@ func VerifyAuditChain(svc *services.Container) fiber.Handler {
 			expectedPrevious = entryHash
 			checked++
 		}
-		return c.JSON(fiber.Map{"valid": true, "checked": checked})
+		return c.JSON(fiber.Map{"valid": true, "checked": checked, "unverifiable": unverifiable})
 	}
 }

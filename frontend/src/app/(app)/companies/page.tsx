@@ -39,12 +39,13 @@ const emptyForm = {
 }
 
 function formatCNPJ(value: string) {
-  const digits = value.replace(/\D/g, '').slice(0, 14)
-  return digits
-    .replace(/^(\d{2})(\d)/, '$1.$2')
-    .replace(/^(\d{2})\.(\d{3})(\d)/, '$1.$2.$3')
-    .replace(/\.(\d{3})(\d)/, '.$1/$2')
-    .replace(/(\d{4})(\d)/, '$1-$2')
+  // New CNPJs may have letters in the first twelve positions.
+  const chars = value.toUpperCase().replace(/[^0-9A-Z]/g, '').slice(0, 14)
+  return chars
+    .replace(/^(\w{2})(\w)/, '$1.$2')
+    .replace(/^(\w{2})\.(\w{3})(\w)/, '$1.$2.$3')
+    .replace(/\.(\w{3})(\w)/, '.$1/$2')
+    .replace(/(\w{4})(\w)/, '$1-$2')
 }
 
 export default function CompaniesPage() {
@@ -171,8 +172,8 @@ function CompanyModal({ company, onClose, onSaved }: { company: CustomerCompany 
   const [lookupLoading, setLookupLoading] = useState(false)
 
   const lookupCNPJ = async () => {
-    const digits = String(form.cnpj || '').replace(/\D/g, '')
-    if (digits.length !== 14) {
+    const digits = String(form.cnpj || '').toUpperCase().replace(/[^0-9A-Z]/g, '')
+    if (!/^[0-9A-Z]{12}\d{2}$/.test(digits)) {
       toast.error('Informe um CNPJ válido')
       return
     }

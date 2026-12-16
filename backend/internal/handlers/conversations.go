@@ -264,7 +264,11 @@ func GetConversations(svc *services.Container) fiber.Handler {
 			visibilityUserID = userID
 			visibilityRole = roleSlug
 		}
-		conversations, err := svc.Message.GetConversations(companyID, status, assignedTo, teamID, channelID, unassigned == "true", limit, offset, "", contactID, visibilityUserID, visibilityRole, c.Query("search"))
+		mentionedUserID := ""
+		if c.Query("mentions") == "true" {
+			mentionedUserID = userID
+		}
+		conversations, err := svc.Message.GetConversations(companyID, status, assignedTo, teamID, channelID, unassigned == "true", limit, offset, "", contactID, visibilityUserID, visibilityRole, c.Query("search"), mentionedUserID)
 		if err != nil {
 			log.Printf("[CONVERSATIONS] failed to list conversations for company %s: %v", companyID, err)
 			return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": err.Error()})
@@ -368,6 +372,11 @@ func TransferConversation(svc *services.Container) fiber.Handler {
 		if err := svc.Message.TransferConversation(conversationID, companyID, body.UserID, body.TeamID, body.ClearTeam); err != nil {
 			return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": err.Error()})
 		}
+
+		// The dashboard counts transfers from the audit log.
+		logAuditEvent(svc.DB, c, "conversation.transfer", "conversation", conversationID, fiber.Map{
+			"conversation_id": conversationID, "to_user_id": body.UserID, "to_team_id": body.TeamID,
+		})
 
 		return c.JSON(fiber.Map{"message": "Conversation transferred"})
 	}
@@ -577,11 +586,14 @@ func SendTextMessage(svc *services.Container) fiber.Handler {
 				log.Printf("[CONVERSATIONS] failed to auto-assign conversation %s: %v", conversationID, err)
 			}
 		}
-		if _, err := svc.DB.Exec(`
-			UPDATE conversations SET first_response_at = COALESCE(first_response_at, NOW())
-			WHERE id = $1 AND company_id = $2
-		`, conversationID, companyID); err != nil {
-			log.Printf("[CONVERSATIONS] failed to update first_response_at for conversation %s: %v", conversationID, err)
+		// A note is not an answer to the customer.
+		if !body.IsPrivate {
+			if _, err := svc.DB.Exec(`
+				UPDATE conversations SET first_response_at = COALESCE(first_response_at, NOW())
+				WHERE id = $1 AND company_id = $2
+			`, conversationID, companyID); err != nil {
+				log.Printf("[CONVERSATIONS] failed to update first_response_at for conversation %s: %v", conversationID, err)
+			}
 		}
 
 		// If not private, send through the conversation channel

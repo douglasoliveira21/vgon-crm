@@ -14,6 +14,7 @@ func SetupRoutes(app *fiber.App, svc *services.Container, wsHub *websocket.Hub) 
 	app.Get("/health/ready", Readiness(svc))
 
 	app.Get("/uploads/*", ServeUpload(svc))
+	svc.Bot.PublicMediaURL = func(mediaURL string) string { return publicCampaignMediaURL(svc, mediaURL) }
 
 	api := app.Group("/api")
 	api.Get("/health/live", Liveness())
@@ -193,6 +194,7 @@ func SetupRoutes(app *fiber.App, svc *services.Container, wsHub *websocket.Hub) 
 	bots.Get("/", GetBotFlows(svc))
 	bots.Get("/:id", GetBotFlow(svc))
 	bots.Post("/", CreateBotFlow(svc))
+	bots.Post("/media", UploadBotMedia(svc))
 	bots.Post("/:id/duplicate", DuplicateBotFlow(svc))
 	bots.Post("/:id/publish", PublishBotFlow(svc))
 	bots.Post("/:id/unpublish", UnpublishBotFlow(svc))

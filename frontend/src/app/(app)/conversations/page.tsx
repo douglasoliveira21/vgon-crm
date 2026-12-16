@@ -45,6 +45,7 @@ import {
   Pause,
   Download,
   UserRound,
+  StickyNote,
 } from 'lucide-react'
 import { clsx } from 'clsx'
 import toast from 'react-hot-toast'
@@ -400,6 +401,10 @@ export default function ConversationsPage() {
   const [conversationContextMenu, setConversationContextMenu] = useState<{ x: number; y: number; conversation: Conversation } | null>(null)
   const [showConversationMenu, setShowConversationMenu] = useState(false)
   const [replyingTo, setReplyingTo] = useState<Message | null>(null)
+  // An internal note is only seen by the team; it never goes to the customer.
+  const [noteMode, setNoteMode] = useState(false)
+  const draftsRef = useRef<Map<string, { text: string; reply: Message | null; note: boolean }>>(new Map())
+  const draftOwnerRef = useRef('')
   const mediaRecorderRef = useRef<MediaRecorder | null>(null)
   const audioChunksRef = useRef<Blob[]>([])
   const recordingIntervalRef = useRef<NodeJS.Timeout | null>(null)
@@ -463,23 +468,48 @@ export default function ConversationsPage() {
     fetchCompanies()
   }, [channelFilter, teamFilter, mentionsFilter, user?.id])
 
-  // Applies the ?conversation=<id> deep link once per URL value. Without
-  // tracking that, this effect re-ran every time `conversations` changed for
-  // any unrelated reason (periodic refresh, a read-count update, a new
-  // message bumping the list) — and since the URL param never gets cleared
-  // when the user manually picks a different chat, it kept snapping the
-  // selection back to whatever conversation the page was first opened with,
-  // even though the fetched messages (a separate state update) correctly
-  // reflected the chat the user actually clicked.
+  // Opens ?conversation=<id> (notifications, search, alerts). The conversation
+  // is asked to the server: it may be resolved, someone else's or simply not
+  // in the tab on screen. The parameter is then dropped from the address, so
+  // the same link works again later and never pulls the attendant back.
   const appliedConversationFilterRef = useRef('')
   useEffect(() => {
-    if (!conversationFilter || appliedConversationFilterRef.current === conversationFilter) return
-    const conversation = conversations.find((item) => item.id === conversationFilter)
-    if (conversation) {
-      appliedConversationFilterRef.current = conversationFilter
-      setSelectedConv(conversation)
+    if (!conversationFilter) {
+      appliedConversationFilterRef.current = ''
+      return
     }
-  }, [conversationFilter, conversations])
+    if (!user?.id || appliedConversationFilterRef.current === conversationFilter) return
+    appliedConversationFilterRef.current = conversationFilter
+    api.get(`/conversations/${conversationFilter}`)
+      .then((response) => selectConversation(response.data as Conversation))
+      .catch(() => toast.error('Esta conversa não existe mais ou você não tem acesso a ela'))
+      .finally(() => {
+        const params = new URLSearchParams(window.location.search)
+        if (params.get('conversation') !== conversationFilter) return
+        params.delete('conversation')
+        const query = params.toString()
+        window.history.replaceState(null, '', window.location.pathname + (query ? `?${query}` : ''))
+      })
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [conversationFilter, user?.id])
+
+  // Each conversation keeps its own unsent text. There was a single box for
+  // all of them, so text written for one customer could be sent to another.
+  useEffect(() => {
+    const next = selectedConv?.id || ''
+    if (draftOwnerRef.current === next) return
+    if (draftOwnerRef.current) {
+      if (newMessage.trim()) draftsRef.current.set(draftOwnerRef.current, { text: newMessage, reply: replyingTo, note: noteMode })
+      else draftsRef.current.delete(draftOwnerRef.current)
+    }
+    draftOwnerRef.current = next
+    const draft = draftsRef.current.get(next)
+    setNewMessage(draft?.text || '')
+    setReplyingTo(draft?.reply || null)
+    setNoteMode(draft?.note || false)
+    setShowQuickReplies(false)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selectedConv?.id])
 
   useEffect(() => {
     conversationsRef.current = conversations
@@ -667,18 +697,21 @@ export default function ConversationsPage() {
         setConversations((prev) =>
           prev.map((c) =>
             c.id === data.conversation_id
-              ? { ...c, last_message_preview: data.preview || data.content || '📎 Mídia', last_message_at: data.created_at, unread_count: 0 }
+              ? data.is_private
+                ? { ...c, unread_count: 0 }
+                : { ...c, last_message_preview: data.preview || data.content || '📎 Mídia', last_message_at: data.created_at, unread_count: 0 }
               : c
           )
         )
       } else {
+        if (data.is_private) return
         // Message for another chat - update sidebar with unread count
         setConversations((prev) => {
           const exists = prev.find((c) => c.id === data.conversation_id)
           if (exists) {
             return prev.map((c) =>
               c.id === data.conversation_id
-                ? { ...c, last_message_preview: data.preview || data.content || '📎 Mídia', last_message_at: data.created_at, unread_count: (c.unread_count || 0) + 1 }
+                ? { ...c, last_message_preview: data.preview || data.content || '📎 Mídia', last_message_at: data.created_at, unread_count: (c.unread_count || 0) + (data.sender_type === 'contact' ? 1 : 0) }
                 : c
             )
           }
@@ -774,6 +807,7 @@ export default function ConversationsPage() {
       const channelParam = channelFilter
       if (channelParam) params.channel = channelParam
       if (teamFilter) params.team_id = teamFilter
+      if (mentionsFilter) params.mentions = 'true'
 
       // Tab filter
       if (!teamFilter && !mentionsFilter && filter === 'mine') params.assigned_to = user?.id
@@ -815,17 +849,8 @@ export default function ConversationsPage() {
 
       const response = await api.get('/conversations', { params, signal: controller.signal })
       if (loadingNextPage || requestId === conversationsRequestRef.current) {
-        let nextConversations: Conversation[] = response.data.conversations || []
+        const nextConversations: Conversation[] = response.data.conversations || []
         setHasMoreConversations(nextConversations.length >= params.limit)
-        if (mentionsFilter && user) {
-          const tokens = [user.name, user.email?.split('@')[0]]
-            .filter(Boolean)
-            .map((value) => `@${String(value).toLowerCase()}`)
-          nextConversations = nextConversations.filter((conversation) => {
-            const preview = (conversation.last_message_preview || '').toLowerCase()
-            return tokens.some((token) => preview.includes(token))
-          })
-        }
         if (loadingNextPage) {
           setConversations((prev) => {
             const known = new Set(prev.map((c) => c.id))
@@ -1093,17 +1118,19 @@ export default function ConversationsPage() {
     e?.preventDefault()
     if (!newMessage.trim() || !selectedConv) return
 
+    const conversationId = selectedConv.id
+    const isNote = noteMode
     const tempId = `temp-${Date.now()}`
     const optimisticMsg: Message = {
       id: tempId,
-      conversation_id: selectedConv.id,
+      conversation_id: conversationId,
       sender_type: 'user',
       sender_id: user?.id,
       sender_name: user?.name,
       content: newMessage,
       message_type: 'text',
       status: 'sent',
-      is_private: false,
+      is_private: isNote,
       reply_to_content: replyingTo?.content || undefined,
       reply_to_sender: replyingTo ? (replyingTo.sender_type === 'user' ? 'Você' : replyingTo.sender_name || 'Contato') : undefined,
       created_at: new Date().toISOString(),
@@ -1114,11 +1141,13 @@ export default function ConversationsPage() {
     const quotedMessage = replyingTo
     setNewMessage('')
     setReplyingTo(null)
+    setNoteMode(false)
     scrollToBottom()
 
     try {
-      await api.post(`/conversations/${selectedConv.id}/messages/text`, {
+      await api.post(`/conversations/${conversationId}/messages/text`, {
         content: msgContent,
+        is_private: isNote,
         reply_to_id: quotedMessage?.id || null,
       })
     } catch (error: any) {
@@ -1126,8 +1155,16 @@ export default function ConversationsPage() {
       // generic message, and give the text back so it isn't lost.
       toast.error(error.response?.data?.error || 'Erro ao enviar mensagem')
       setMessages((prev) => prev.filter((m) => m.id !== tempId))
+      if (selectedConvRef.current?.id !== conversationId) {
+        // Another chat is open by now: the text goes back to its own.
+        if (!draftsRef.current.has(conversationId)) {
+          draftsRef.current.set(conversationId, { text: msgContent, reply: quotedMessage, note: isNote })
+        }
+        return
+      }
       setNewMessage((current) => (current.trim() ? current : msgContent))
       if (quotedMessage) setReplyingTo(quotedMessage)
+      setNoteMode(isNote)
     }
   }
 
@@ -1455,8 +1492,12 @@ export default function ConversationsPage() {
 
   // Mention user
   const mentionUser = (userName: string) => {
-    setNewMessage((prev) => prev + `@${userName} `)
+    // Mentioning a colleague is for the team, never for the customer.
+    setNoteMode(true)
+    setReplyingTo(null)
+    setNewMessage((prev) => prev + (prev && !/\s$/.test(prev) ? ' ' : '') + `@${userName} `)
     setShowMentionModal(false)
+    setTimeout(() => composerRef.current?.focus(), 0)
   }
 
   const makeCall = async () => {
@@ -1522,6 +1563,8 @@ export default function ConversationsPage() {
   const handlePaste = (e: React.ClipboardEvent) => {
     const items = e.clipboardData?.items
     if (!items || !selectedConv) return
+    // Excel and Word put the text and a picture of it on the clipboard.
+    if (e.clipboardData.getData('text/plain').trim()) return
 
     for (let i = 0; i < items.length; i++) {
       const item = items[i]
@@ -2043,7 +2086,7 @@ export default function ConversationsPage() {
               <button
                 onClick={() => setShowMentionModal(true)}
                 className="p-2 text-gray-400 hover:text-purple-600 hover:bg-purple-50 rounded-lg"
-                title="Mencionar atendente"
+                title="Mencionar colega em nota interna"
               >
                 <AtSign size={18} />
               </button>
@@ -2142,15 +2185,16 @@ export default function ConversationsPage() {
                 <div
                   className={clsx(
                     'max-w-[85%] rounded-2xl px-4 py-2.5 shadow-sm sm:max-w-[70%]',
-                    msg.sender_type === 'user'
-                      ? 'bg-gradient-to-br from-blue-600 to-cyan-500 text-white rounded-br-md shadow-lg shadow-blue-950/20'
-                      : 'bg-white dark:bg-[#112238] text-slate-100 rounded-bl-md border border-slate-700/80',
-                    msg.is_private && 'bg-yellow-50 border-yellow-200 text-yellow-900'
+                    msg.is_private
+                      ? 'border border-yellow-300 bg-yellow-50 text-yellow-900'
+                      : msg.sender_type === 'user'
+                        ? 'bg-gradient-to-br from-blue-600 to-cyan-500 text-white rounded-br-md shadow-lg shadow-blue-950/20'
+                        : 'bg-white dark:bg-[#112238] text-slate-100 rounded-bl-md border border-slate-700/80'
                   )}
                 >
                   {/* Sender name */}
                   {msg.sender_type === 'user' && msg.sender_name && (
-                    <p className={`text-xs font-bold mb-0.5 ${msg.sender_type === 'user' ? 'text-white/90' : 'text-gray-700'}`}>
+                    <p className={`text-xs font-bold mb-0.5 ${msg.is_private ? 'text-yellow-900' : 'text-white/90'}`}>
                       {msg.sender_name}
                     </p>
                   )}
@@ -2332,6 +2376,12 @@ export default function ConversationsPage() {
               </div>
             )}
             <div className="p-3 sm:p-4">
+            {noteMode && !isRecording && (
+              <div className="mb-2 flex items-center justify-between gap-3 rounded-lg border border-yellow-300 bg-yellow-50 px-3 py-2 text-xs font-medium text-yellow-900">
+                <span>🔒 Nota interna: só a equipe vê. O cliente não recebe.</span>
+                <button type="button" onClick={() => setNoteMode(false)} className="shrink-0 underline">Escrever ao cliente</button>
+              </div>
+            )}
             {isRecording ? (
               <div className="flex items-center gap-3 sm:gap-4">
                 <button onClick={cancelRecording} aria-label="Cancelar gravação" className="shrink-0 p-2 text-red-500 hover:bg-red-50 dark:hover:bg-red-500/10 rounded-lg">
@@ -2396,6 +2446,17 @@ export default function ConversationsPage() {
                   )}
                 </div>
 
+                {/* Internal note */}
+                <button
+                  type="button"
+                  onClick={() => { setNoteMode(!noteMode); setReplyingTo(null); composerRef.current?.focus() }}
+                  aria-pressed={noteMode}
+                  title={noteMode ? 'Voltar a escrever ao cliente' : 'Escrever nota interna (só a equipe vê)'}
+                  className={clsx('rounded-lg p-2', noteMode ? 'bg-yellow-100 text-yellow-700' : 'text-gray-400 hover:bg-gray-100 hover:text-gray-600')}
+                >
+                  <StickyNote size={20} />
+                </button>
+
                 {/* Input */}
                 <div className="flex-1 relative">
                   <textarea
@@ -2458,7 +2519,7 @@ export default function ConversationsPage() {
                         sendMessage()
                       }
                     }}
-                    placeholder="Digite uma mensagem... (/ para atalhos)"
+                    placeholder={noteMode ? 'Escreva uma nota para a equipe...' : 'Digite uma mensagem... (/ para atalhos)'}
                     spellCheck={user?.spellcheck_enabled !== false}
                     lang="pt-BR"
                     className="min-h-[46px] w-full resize-none rounded-xl border border-slate-700 bg-slate-50 dark:bg-slate-900/80 px-4 py-3 pr-10 text-sm text-slate-100 outline-none placeholder:text-slate-500 focus:border-cyan-400 focus:ring-1 focus:ring-cyan-400/20 max-h-32"
@@ -3370,6 +3431,7 @@ function ContactPanel({
         </button>
         <h3 className="font-semibold text-gray-900 text-sm dark:text-white">{conversation.contact_name}</h3>
         <p className="text-xs text-gray-500 dark:text-gray-400">{conversation.contact_phone}</p>
+        <p className="text-xs text-gray-500 dark:text-gray-400">Protocolo {conversation.id.slice(0, 8).toUpperCase()}</p>
       </div>
 
       <div className="space-y-4">
