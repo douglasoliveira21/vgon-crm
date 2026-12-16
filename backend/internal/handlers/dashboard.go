@@ -68,6 +68,11 @@ func GetDashboard(svc *services.Container) fiber.Handler {
 			queryInt(svc.DB, operations, "transfers", "SELECT COUNT(*) FROM audit_logs a WHERE a.company_id = $1 AND a.action ILIKE '%transfer%' AND a.created_at >= "+periodSQL(period)+" AND a.metadata->>'conversation_id' IN (SELECT id::text FROM conversations WHERE company_id = $1 AND team_id = $2)", companyID, teamID)
 		}
 
+		slaAlerts := []fiber.Map{}
+		if roleSlug != "sales" { // the alerts name customers of other attendants
+			slaAlerts = fetchSLAAlerts(svc.DB, companyID, teamID, channelID)
+		}
+
 		return c.JSON(fiber.Map{
 			"supervisor":            isSupervisor,
 			"stats":                 stats,
@@ -78,7 +83,7 @@ func GetDashboard(svc *services.Container) fiber.Handler {
 			"agents":                agents,
 			"channel_distribution":  fetchChannelDistribution(svc.DB, companyID, teamID, channelID, period),
 			"sla_by_channel":        fetchSLAByChannel(svc.DB, companyID, teamID, channelID, period),
-			"sla_alerts":            fetchSLAAlerts(svc.DB, companyID, teamID, channelID),
+			"sla_alerts":            slaAlerts,
 			"filters":               filters,
 			"announcements":         fetchDashboardAnnouncements(svc.DB, companyID, userID),
 			"channels":              fetchDashboardChannels(svc.DB, companyID),

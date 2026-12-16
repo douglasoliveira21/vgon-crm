@@ -4,8 +4,10 @@ import (
 	"strings"
 	"time"
 
+	"github.com/evocrm/backend/internal/middleware"
 	"github.com/evocrm/backend/internal/services"
 	"github.com/gofiber/fiber/v2"
+	"github.com/lib/pq"
 )
 
 func GlobalSearch(svc *services.Container) fiber.Handler {
@@ -22,20 +24,21 @@ func GlobalSearch(svc *services.Container) fiber.Handler {
 			})
 		}
 
-		like := "%" + query + "%"
-		contacts, err := searchContacts(svc, companyID, like)
+		like := "%" + services.EscapeLike(query) + "%"
+		phones := pq.Array(services.PhoneSearchPatterns(query))
+		contacts, err := searchContacts(svc, companyID, like, phones)
 		if err != nil {
 			return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": err.Error()})
 		}
 		visibilityUserID := ""
-		if roleSlug == "agent" || roleSlug == "supervisor" {
+		if middleware.RestrictedConversations(roleSlug) {
 			visibilityUserID = userID
 		}
-		conversations, err := searchConversations(svc, companyID, like, visibilityUserID, roleSlug)
+		conversations, err := searchConversations(svc, companyID, like, phones, visibilityUserID, roleSlug)
 		if err != nil {
 			return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": err.Error()})
 		}
-		companies, err := searchCompanies(svc, companyID, like)
+		companies, err := searchCompanies(svc, companyID, like, services.CleanCNPJ(query))
 		if err != nil {
 			return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": err.Error()})
 		}
@@ -48,7 +51,7 @@ func GlobalSearch(svc *services.Container) fiber.Handler {
 	}
 }
 
-func searchContacts(svc *services.Container, companyID, like string) ([]fiber.Map, error) {
+func searchContacts(svc *services.Container, companyID, like string, phones interface{}) ([]fiber.Map, error) {
 	rows, err := svc.DB.Query(`
 		SELECT c.id, COALESCE(NULLIF(c.name, ''), c.phone, c.email, 'Contato'),
 		       COALESCE(c.phone, ''), COALESCE(c.email, ''), COALESCE(c.company_name, cc.name, ''),
@@ -57,12 +60,12 @@ func searchContacts(svc *services.Container, companyID, like string) ([]fiber.Ma
 		LEFT JOIN customer_companies cc ON cc.id = c.customer_company_id
 		WHERE c.company_id = $1
 		  AND (
-			c.name ILIKE $2 OR c.phone ILIKE $2 OR c.email ILIKE $2 OR
+			c.name ILIKE $2 OR c.phone ILIKE $2 OR c.phone LIKE ANY($3) OR c.email ILIKE $2 OR
 			c.company_name ILIKE $2 OR cc.name ILIKE $2
 		  )
 		ORDER BY LOWER(COALESCE(NULLIF(c.name, ''), c.phone, c.email, ''))
 		LIMIT 10
-	`, companyID, like)
+	`, companyID, like, phones)
 	if err != nil {
 		return nil, err
 	}
@@ -79,23 +82,11 @@ func searchContacts(svc *services.Container, companyID, like string) ([]fiber.Ma
 	return items, rows.Err()
 }
 
-func searchConversations(svc *services.Container, companyID, like, visibilityUserID, visibilityRole string) ([]fiber.Map, error) {
+func searchConversations(svc *services.Container, companyID, like string, phones interface{}, visibilityUserID, visibilityRole string) ([]fiber.Map, error) {
 	visibility := ""
-	args := []interface{}{companyID, like}
+	args := []interface{}{companyID, like, phones}
 	if visibilityUserID != "" {
-		if visibilityRole == "supervisor" {
-			visibility = ` AND conv.team_id IS NOT NULL AND EXISTS (
-				SELECT 1 FROM team_users visible_tu WHERE visible_tu.team_id = conv.team_id AND visible_tu.user_id = $3 AND COALESCE(visible_tu.is_supervisor, false) = true
-			)`
-		} else {
-			visibility = ` AND (
-			conv.assigned_to = $3
-			OR (conv.assigned_to IS NULL AND conv.team_id IS NOT NULL AND EXISTS (
-				SELECT 1 FROM team_users visible_tu WHERE visible_tu.team_id = conv.team_id AND visible_tu.user_id = $3
-			))
-			OR (conv.assigned_to IS NULL AND conv.team_id IS NULL)
-		)`
-		}
+		visibility = " AND " + middleware.ConversationVisibilitySQL(visibilityRole, "conv", 4)
 		args = append(args, visibilityUserID)
 	}
 	rows, err := svc.DB.Query(`
@@ -111,7 +102,7 @@ func searchConversations(svc *services.Container, companyID, like, visibilityUse
 		WHERE conv.company_id = $1
 		  `+visibility+`
 		  AND (
-			ct.name ILIKE $2 OR ct.phone ILIKE $2 OR ct.email ILIKE $2 OR
+			ct.name ILIKE $2 OR ct.phone ILIKE $2 OR ct.phone LIKE ANY($3) OR ct.email ILIKE $2 OR
 			conv.subject ILIKE $2 OR conv.last_message_preview ILIKE $2 OR
 			cc.name ILIKE $2 OR ch.name ILIKE $2
 		  )
@@ -135,7 +126,7 @@ func searchConversations(svc *services.Container, companyID, like, visibilityUse
 	return items, rows.Err()
 }
 
-func searchCompanies(svc *services.Container, companyID, like string) ([]fiber.Map, error) {
+func searchCompanies(svc *services.Container, companyID, like, cnpj string) ([]fiber.Map, error) {
 	rows, err := svc.DB.Query(`
 		SELECT id, COALESCE(name, trade_name, legal_name, 'Empresa'), COALESCE(cnpj, ''),
 		       COALESCE(trade_name, ''), COALESCE(legal_name, ''), COALESCE(email, ''), COALESCE(phone, ''),
@@ -144,11 +135,12 @@ func searchCompanies(svc *services.Container, companyID, like string) ([]fiber.M
 		WHERE company_id = $1
 		  AND (
 			name ILIKE $2 OR cnpj ILIKE $2 OR trade_name ILIKE $2 OR
-			legal_name ILIKE $2 OR email ILIKE $2 OR phone ILIKE $2
+			legal_name ILIKE $2 OR email ILIKE $2 OR phone ILIKE $2 OR
+			($3 <> '' AND regexp_replace(UPPER(COALESCE(cnpj, '')), '[^0-9A-Z]', '', 'g') LIKE '%' || $3 || '%')
 		  )
 		ORDER BY name
 		LIMIT 10
-	`, companyID, like)
+	`, companyID, like, cnpj)
 	if err != nil {
 		return nil, err
 	}

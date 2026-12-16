@@ -2,6 +2,7 @@ package services
 
 import (
 	"database/sql"
+	"errors"
 	"fmt"
 	"log"
 	"regexp"
@@ -9,9 +10,11 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/evocrm/backend/internal/middleware"
 	"github.com/evocrm/backend/internal/models"
 	"github.com/evocrm/backend/internal/websocket"
 	"github.com/google/uuid"
+	"github.com/lib/pq"
 	"github.com/redis/go-redis/v9"
 )
 
@@ -243,32 +246,20 @@ func (s *MessageService) notifyMentions(companyID, authorID, conversationID, con
 // conversationVisibilityFilter restricts conversations "c" to what the user in
 // argument argIdx may open. Managers get no filter.
 func conversationVisibilityFilter(role string, argIdx int) string {
-	if role == "supervisor" {
-		return fmt.Sprintf(` AND c.team_id IS NOT NULL AND EXISTS (
-			SELECT 1 FROM team_users visible_tu
-			WHERE visible_tu.team_id = c.team_id AND visible_tu.user_id = $%d AND COALESCE(visible_tu.is_supervisor, false) = true
-		)`, argIdx)
-	}
-	return fmt.Sprintf(` AND (
-		c.assigned_to = $%d
-		OR (c.assigned_to IS NULL AND c.team_id IS NOT NULL AND EXISTS (
-			SELECT 1 FROM team_users visible_tu WHERE visible_tu.team_id = c.team_id AND visible_tu.user_id = $%d
-		))
-		OR (c.assigned_to IS NULL AND c.team_id IS NULL)
-	)`, argIdx, argIdx)
+	return " AND " + middleware.ConversationVisibilitySQL(role, "c", argIdx)
 }
 
 // UnreadCounts feeds the badges of the conversation tabs, counting only what
 // each tab would list for this user.
 func (s *MessageService) UnreadCounts(companyID, userID, role string) (mine, unassigned, all int, err error) {
-	restricted := role == "agent" || role == "supervisor"
+	restricted := middleware.RestrictedConversations(role)
 	filter := ""
 	if restricted {
 		filter = conversationVisibilityFilter(role, 2)
 	}
 	// An attendant's "unassigned" tab leaves out the team queues.
 	unassignedOnly := "c.assigned_to IS NULL"
-	if role == "agent" {
+	if restricted && role != "supervisor" {
 		unassignedOnly += " AND c.team_id IS NULL"
 	}
 	err = s.db.QueryRow(`
@@ -285,7 +276,8 @@ func (s *MessageService) UnreadCounts(companyID, userID, role string) (mine, una
 // protocolPattern is what ConversationProtocol produces.
 var protocolPattern = regexp.MustCompile(`^[0-9a-fA-F]{8}$`)
 
-func escapeLike(term string) string {
+// EscapeLike makes the LIKE wildcards of a typed search literal.
+func EscapeLike(term string) string {
 	return strings.NewReplacer(`\`, `\\`, "%", `\%`, "_", `\_`).Replace(term)
 }
 
@@ -329,10 +321,15 @@ func (s *MessageService) GetConversations(companyID string, status string, assig
 		if searchTerm := strings.TrimSpace(conversationIDs[4]); searchTerm != "" {
 			// Escape the LIKE wildcards so searching for "%" or "_" looks for
 			// those characters instead of matching every conversation.
-			escaped := escapeLike(searchTerm)
+			escaped := EscapeLike(searchTerm)
 			match := fmt.Sprintf("co.name ILIKE $%d OR co.phone ILIKE $%d OR c.last_message_preview ILIKE $%d", argIdx, argIdx, argIdx)
 			args = append(args, "%"+escaped+"%")
 			argIdx++
+			if phones := PhoneSearchPatterns(searchTerm); len(phones) > 0 {
+				match += fmt.Sprintf(" OR co.phone LIKE ANY($%d)", argIdx)
+				args = append(args, pq.Array(phones))
+				argIdx++
+			}
 			if protocol := strings.TrimPrefix(searchTerm, "#"); protocolPattern.MatchString(protocol) {
 				match += fmt.Sprintf(" OR c.id::text LIKE $%d", argIdx)
 				args = append(args, strings.ToLower(protocol)+"%")
@@ -393,7 +390,7 @@ func (s *MessageService) GetConversations(companyID string, status string, assig
 
 	if unassigned {
 		query += " AND c.assigned_to IS NULL"
-		if visibilityUserID != "" && visibilityRole == "agent" {
+		if visibilityUserID != "" && visibilityRole != "supervisor" {
 			query += " AND c.team_id IS NULL"
 		}
 	}
@@ -477,6 +474,83 @@ func (s *MessageService) AutoAssignIfUnassigned(conversationID, userID, companyI
 	return nil
 }
 
+var (
+	errInactiveTarget = errors.New("O atendente escolhido não existe ou está desativado")
+	// ErrAlreadyResolved means there was nothing left to close.
+	ErrAlreadyResolved = errors.New("A conversa já estava resolvida")
+)
+
+// UnassignConversation puts the conversation back in the queue. A resolved one
+// stays resolved.
+func (s *MessageService) UnassignConversation(conversationID, companyID string) error {
+	if _, err := s.db.Exec(`
+		UPDATE conversations SET assigned_to = NULL,
+			status = CASE WHEN status = 'resolved' THEN status ELSE 'open' END, updated_at = NOW()
+		WHERE id = $1 AND company_id = $2
+	`, conversationID, companyID); err != nil {
+		return err
+	}
+	s.publishConversationState(companyID, conversationID)
+	return nil
+}
+
+// ReleaseUserConversations returns a deactivated user's open conversations to
+// the queue, so the customers are not left waiting for someone who is gone.
+func (s *MessageService) ReleaseUserConversations(userID string) error {
+	rows, err := s.db.Query(`
+		UPDATE conversations SET assigned_to = NULL, status = 'open', updated_at = NOW()
+		WHERE assigned_to = $1 AND status <> 'resolved'
+		RETURNING id, company_id
+	`, userID)
+	if err != nil {
+		return err
+	}
+	released := [][2]string{}
+	for rows.Next() {
+		var item [2]string
+		if err := rows.Scan(&item[0], &item[1]); err != nil {
+			rows.Close()
+			return err
+		}
+		released = append(released, item)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	for _, item := range released {
+		s.publishConversationState(item[1], item[0])
+		distributeConversation(s.db, s.wsHub, item[1], item[0])
+	}
+	return nil
+}
+
+// AnnounceSentMessage shows an already stored text message in the list and on
+// the open screens.
+func (s *MessageService) AnnounceSentMessage(companyID, conversationID, messageID, userID, content string) {
+	preview := truncatePreview(content, 100)
+	if _, err := s.db.Exec(`
+		UPDATE conversations SET last_message_at = NOW(), last_message_preview = $1, updated_at = NOW()
+		WHERE id = $2 AND company_id = $3
+	`, preview, conversationID, companyID); err != nil {
+		log.Printf("[MESSAGE] failed to update conversation %s preview: %v", conversationID, err)
+	}
+	s.wsHub.BroadcastToCompany(companyID, websocket.EventNewMessage, map[string]interface{}{
+		"id": messageID, "conversation_id": conversationID, "sender_type": "user", "sender_id": userID,
+		"content": content, "message_type": "text", "status": "sent", "created_at": time.Now(),
+	})
+}
+
+// MarkFirstResponse records when the customer first got an answer.
+func (s *MessageService) MarkFirstResponse(conversationID, companyID string) {
+	if _, err := s.db.Exec(`
+		UPDATE conversations SET first_response_at = COALESCE(first_response_at, NOW())
+		WHERE id = $1 AND company_id = $2
+	`, conversationID, companyID); err != nil {
+		log.Printf("[MESSAGE] failed to update first_response_at for conversation %s: %v", conversationID, err)
+	}
+}
+
 // AssignConversation assigns a conversation to a user
 func (s *MessageService) AssignConversation(conversationID, userID, companyID string) error {
 	tx, err := s.db.Begin()
@@ -486,14 +560,14 @@ func (s *MessageService) AssignConversation(conversationID, userID, companyID st
 	defer tx.Rollback()
 
 	var sameCompany bool
-	if err := tx.QueryRow(`SELECT EXISTS (SELECT 1 FROM users WHERE id = $1 AND company_id = $2)`, userID, companyID).Scan(&sameCompany); err != nil {
+	if err := tx.QueryRow(`SELECT EXISTS (SELECT 1 FROM users WHERE id = $1 AND company_id = $2 AND COALESCE(is_active, true))`, userID, companyID).Scan(&sameCompany); err != nil {
 		return err
 	} else if !sameCompany {
-		return fmt.Errorf("usuário de destino não encontrado")
+		return errInactiveTarget
 	}
 
 	_, err = tx.Exec(`
-		UPDATE conversations SET assigned_to = $1, status = 'in_progress', updated_at = NOW()
+		UPDATE conversations SET assigned_to = $1, status = 'in_progress', resolved_at = NULL, updated_at = NOW()
 		WHERE id = $2 AND company_id = $3
 	`, userID, conversationID, companyID)
 	if err != nil {
@@ -525,14 +599,14 @@ func (s *MessageService) TransferConversation(conversationID, companyID string, 
 		// a request could hand its own conversation to a user belonging to a
 		// different tenant, who would then see it in their inbox.
 		var sameCompany bool
-		if err := tx.QueryRow(`SELECT EXISTS (SELECT 1 FROM users WHERE id = $1 AND company_id = $2)`, *toUserID, companyID).Scan(&sameCompany); err != nil {
+		if err := tx.QueryRow(`SELECT EXISTS (SELECT 1 FROM users WHERE id = $1 AND company_id = $2 AND COALESCE(is_active, true))`, *toUserID, companyID).Scan(&sameCompany); err != nil {
 			return err
 		} else if !sameCompany {
-			return fmt.Errorf("usuário de destino não encontrado")
+			return errInactiveTarget
 		}
 
 		result, err := tx.Exec(`
-			UPDATE conversations SET assigned_to = $1, status = 'in_progress', updated_at = NOW()
+			UPDATE conversations SET assigned_to = $1, status = 'in_progress', resolved_at = NULL, updated_at = NOW()
 			WHERE id = $2 AND company_id = $3
 		`, *toUserID, conversationID, companyID)
 		if err != nil {
@@ -652,16 +726,19 @@ func (s *MessageService) CloseConversation(conversationID, companyID string) err
 	}
 	defer tx.Rollback()
 
-	_, err = tx.Exec(`
+	result, err := tx.Exec(`
 		UPDATE conversations
 		SET status = 'resolved',
 			resolved_at = NOW(),
 			assigned_to = NULL,
 			updated_at = NOW()
-		WHERE id = $1 AND company_id = $2
+		WHERE id = $1 AND company_id = $2 AND status <> 'resolved'
 	`, conversationID, companyID)
 	if err != nil {
 		return err
+	}
+	if closed, err := result.RowsAffected(); err == nil && closed == 0 {
+		return ErrAlreadyResolved
 	}
 
 	if err := clearConversationAutomationState(tx, conversationID); err != nil {

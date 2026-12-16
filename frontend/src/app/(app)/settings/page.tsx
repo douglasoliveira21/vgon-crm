@@ -408,8 +408,8 @@ function TagsManager() {
       toast.success('Tag criada')
       setNewTag('')
       await fetchTags()
-    } catch {
-      toast.error('Erro ao criar tag')
+    } catch (error: any) {
+      toast.error(error.response?.data?.error || 'Erro ao criar tag')
     }
   }
 

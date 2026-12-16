@@ -327,8 +327,8 @@ export default function TenantUsersPage() {
                   value={createForm.password}
                   onChange={(e) => setCreateForm({ ...createForm, password: e.target.value })}
                   className="w-full px-4 py-2.5 bg-gray-900 border border-gray-700 rounded-lg text-white placeholder-gray-500 focus:outline-none focus:border-indigo-500"
-                  placeholder="Mínimo 6 caracteres"
-                  minLength={6}
+                  placeholder="Mínimo 8 caracteres"
+                  minLength={8}
                   required
                 />
               </div>
@@ -375,8 +375,8 @@ export default function TenantUsersPage() {
                   value={newPassword}
                   onChange={(e) => setNewPassword(e.target.value)}
                   className="w-full px-4 py-2.5 bg-gray-900 border border-gray-700 rounded-lg text-white placeholder-gray-500 focus:outline-none focus:border-indigo-500"
-                  placeholder="Nova senha (mín. 6 caracteres)"
-                  minLength={6}
+                  placeholder="Nova senha (mín. 8 caracteres)"
+                  minLength={8}
                   required
                 />
               </div>

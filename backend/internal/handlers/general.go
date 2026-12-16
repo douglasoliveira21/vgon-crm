@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"path/filepath"
@@ -34,6 +35,9 @@ func GetTeams(svc *services.Container) fiber.Handler {
 		if roleSlug == "agent" {
 			membershipJoin = " AND EXISTS (SELECT 1 FROM team_users visible_tu WHERE visible_tu.team_id = t.id AND visible_tu.user_id = $2)"
 			conversationVisibility = " AND (c.assigned_to = $2 OR c.assigned_to IS NULL)"
+			args = append(args, userID)
+		} else if roleSlug == "sales" {
+			conversationVisibility = " AND " + middleware.ConversationVisibilitySQL(roleSlug, "c", 2)
 			args = append(args, userID)
 		} else if roleSlug == "supervisor" {
 			membershipJoin = " AND EXISTS (SELECT 1 FROM team_users visible_tu WHERE visible_tu.team_id = t.id AND visible_tu.user_id = $2 AND COALESCE(visible_tu.is_supervisor, false) = true)"
@@ -422,8 +426,19 @@ func CreateFunnel(svc *services.Container) fiber.Handler {
 			return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "Invalid request"})
 		}
 
+		body.Name = strings.TrimSpace(body.Name)
+		if body.Name == "" {
+			return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "Informe o nome do funil"})
+		}
+
+		// All or nothing: a funnel missing a stage cannot be repaired later.
+		tx, err := svc.DB.Begin()
+		if err != nil {
+			return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "Não foi possível criar o funil"})
+		}
+		defer tx.Rollback()
 		funnelID := uuid.New().String()
-		_, err := svc.DB.Exec(`
+		_, err = tx.Exec(`
 			INSERT INTO funnels (id, company_id, name, description) VALUES ($1, $2, $3, $4)
 		`, funnelID, companyID, body.Name, body.Description)
 		if err != nil {
@@ -435,12 +450,16 @@ func CreateFunnel(svc *services.Container) fiber.Handler {
 			if color == "" {
 				color = "#3B82F6"
 			}
-			if _, err := svc.DB.Exec(`
+			if _, err := tx.Exec(`
 				INSERT INTO funnel_stages (id, funnel_id, name, color, position, is_won, is_lost)
 				VALUES ($1, $2, $3, $4, $5, $6, $7)
 			`, uuid.New().String(), funnelID, stage.Name, color, i, stage.IsWon, stage.IsLost); err != nil {
 				log.Printf("[FUNNELS] failed to create stage %q for funnel %s: %v", stage.Name, funnelID, err)
+				return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "Não foi possível criar o funil"})
 			}
+		}
+		if err := tx.Commit(); err != nil {
+			return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "Não foi possível criar o funil"})
 		}
 
 		return c.Status(fiber.StatusCreated).JSON(fiber.Map{"id": funnelID, "name": body.Name})
@@ -456,7 +475,9 @@ func UpdateFunnel(svc *services.Container) fiber.Handler {
 			Name        string `json:"name"`
 			Description string `json:"description"`
 		}
-		c.BodyParser(&body)
+		if err := c.BodyParser(&body); err != nil || strings.TrimSpace(body.Name) == "" {
+			return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "Informe o nome do funil"})
+		}
 
 		if _, err := svc.DB.Exec("UPDATE funnels SET name = $1, description = $2, updated_at = NOW() WHERE id = $3 AND company_id = $4",
 			body.Name, body.Description, funnelID, companyID); err != nil {
@@ -611,6 +632,8 @@ func belongsToCompany(db *sql.DB, table, id, companyID string) bool {
 		)`
 	case "contacts":
 		query = `SELECT EXISTS (SELECT 1 FROM contacts WHERE id = $1 AND company_id = $2)`
+	case "customer_companies":
+		query = `SELECT EXISTS (SELECT 1 FROM customer_companies WHERE id = $1 AND company_id = $2)`
 	case "users":
 		query = `SELECT EXISTS (SELECT 1 FROM users WHERE id = $1 AND company_id = $2)`
 	case "channels":
@@ -646,8 +669,14 @@ func CreateDeal(svc *services.Container) fiber.Handler {
 			return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "Invalid request"})
 		}
 
-		if !belongsToCompany(svc.DB, "funnels", body.FunnelID, companyID) ||
-			!belongsToCompany(svc.DB, "funnel_stages", body.StageID, companyID) {
+		body.Title = strings.TrimSpace(body.Title)
+		if body.Title == "" {
+			return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "Informe o título da oportunidade"})
+		}
+
+		var stageInFunnel bool
+		_ = svc.DB.QueryRow(`SELECT EXISTS (SELECT 1 FROM funnel_stages WHERE id::text = $1 AND funnel_id::text = $2)`, body.StageID, body.FunnelID).Scan(&stageInFunnel)
+		if !stageInFunnel || !belongsToCompany(svc.DB, "funnels", body.FunnelID, companyID) {
 			return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "Funil ou etapa inválidos"})
 		}
 
@@ -708,7 +737,12 @@ func UpdateDeal(svc *services.Container) fiber.Handler {
 			return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "Situação inválida"})
 		}
 
-		if _, err := svc.DB.Exec(`
+		body.Title = strings.TrimSpace(body.Title)
+		if body.Value != nil && *body.Value < 0 {
+			return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "O valor não pode ser negativo"})
+		}
+
+		result, err := svc.DB.Exec(`
 			UPDATE deals SET title = COALESCE(NULLIF($1, ''), title), value = COALESCE($2, value),
 			status = COALESCE(NULLIF($3, ''), status),
 			loss_reason = CASE WHEN $3 IN ('open', 'won') THEN NULL ELSE COALESCE(NULLIF($4, ''), loss_reason) END,
@@ -716,9 +750,13 @@ func UpdateDeal(svc *services.Container) fiber.Handler {
 			lost_at = CASE WHEN $3 = 'lost' THEN COALESCE(lost_at, NOW()) WHEN $3 IN ('open', 'won') THEN NULL ELSE lost_at END,
 			updated_at = NOW()
 			WHERE id = $5 AND company_id = $6
-		`, body.Title, body.Value, body.Status, body.LossReason, dealID, companyID); err != nil {
+		`, body.Title, body.Value, body.Status, body.LossReason, dealID, companyID)
+		if err != nil {
 			log.Printf("[DEALS] failed to update deal %s: %v", dealID, err)
-			return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "Failed to update deal"})
+			return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "Não foi possível salvar a oportunidade"})
+		}
+		if updated, _ := result.RowsAffected(); updated == 0 {
+			return c.Status(fiber.StatusNotFound).JSON(fiber.Map{"error": "Oportunidade não encontrada"})
 		}
 
 		return c.JSON(fiber.Map{"message": "Deal updated"})
@@ -735,7 +773,13 @@ func MoveDealStage(svc *services.Container) fiber.Handler {
 		}
 		c.BodyParser(&body)
 
-		if !belongsToCompany(svc.DB, "funnel_stages", body.StageID, companyID) {
+		var sameFunnel bool
+		_ = svc.DB.QueryRow(`
+			SELECT EXISTS (
+				SELECT 1 FROM deals d JOIN funnel_stages s ON s.funnel_id = d.funnel_id
+				WHERE d.id::text = $1 AND d.company_id = $2 AND s.id::text = $3
+			)`, dealID, companyID, body.StageID).Scan(&sameFunnel)
+		if !sameFunnel {
 			return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "Etapa inválida"})
 		}
 
@@ -1897,7 +1941,7 @@ func createCampaignRecipients(tx *sql.Tx, campaignID, companyID, filterTag strin
 			  AND NOT EXISTS (
 				SELECT 1 FROM campaign_suppressions suppression
 				WHERE suppression.company_id = c.company_id AND suppression.channel = 'whatsapp'
-				  AND suppression.destination = regexp_replace(c.phone, '\D', '', 'g')
+				  AND `+services.PhoneKeySQL("suppression.destination")+` = `+services.PhoneKeySQL("c.phone")+`
 			  )
 			  AND NOT EXISTS (
 				SELECT 1 FROM contact_channel_consents consent
@@ -1925,7 +1969,7 @@ func createCampaignRecipients(tx *sql.Tx, campaignID, companyID, filterTag strin
 			  AND c.phone IS NOT NULL
 			  AND COALESCE(c.is_opted_out, false) = false
 			  AND COALESCE(c.is_blocked, false) = false
-			  AND NOT EXISTS (SELECT 1 FROM campaign_suppressions s WHERE s.company_id = c.company_id AND s.channel = 'whatsapp' AND s.destination = regexp_replace(c.phone, '\D', '', 'g'))
+			  AND NOT EXISTS (SELECT 1 FROM campaign_suppressions s WHERE s.company_id = c.company_id AND s.channel = 'whatsapp' AND `+services.PhoneKeySQL("s.destination")+` = `+services.PhoneKeySQL("c.phone")+`)
 			  AND NOT EXISTS (SELECT 1 FROM contact_channel_consents consent WHERE consent.contact_id = c.id AND consent.channel IN ('whatsapp', 'marketing') AND consent.purpose = 'marketing' AND consent.status IN ('revoked', 'denied', 'opted_out'))
 			  AND NOT EXISTS (
 				SELECT 1 FROM campaign_contacts previous JOIN campaigns pc ON pc.id = previous.campaign_id
@@ -1944,7 +1988,7 @@ func createCampaignRecipients(tx *sql.Tx, campaignID, companyID, filterTag strin
 			  AND c.phone IS NOT NULL
 			  AND COALESCE(c.is_opted_out, false) = false
 			  AND COALESCE(c.is_blocked, false) = false
-			  AND NOT EXISTS (SELECT 1 FROM campaign_suppressions s WHERE s.company_id = c.company_id AND s.channel = 'whatsapp' AND s.destination = regexp_replace(c.phone, '\D', '', 'g'))
+			  AND NOT EXISTS (SELECT 1 FROM campaign_suppressions s WHERE s.company_id = c.company_id AND s.channel = 'whatsapp' AND `+services.PhoneKeySQL("s.destination")+` = `+services.PhoneKeySQL("c.phone")+`)
 			  AND NOT EXISTS (SELECT 1 FROM contact_channel_consents consent WHERE consent.contact_id = c.id AND consent.channel IN ('whatsapp', 'marketing') AND consent.purpose = 'marketing' AND consent.status IN ('revoked', 'denied', 'opted_out'))
 			  AND NOT EXISTS (
 				SELECT 1 FROM campaign_contacts previous JOIN campaigns pc ON pc.id = previous.campaign_id
@@ -2050,7 +2094,7 @@ func runCampaignSender(ctx context.Context, svc *services.Container, campaignID,
 				OR EXISTS (
 					SELECT 1 FROM campaign_suppressions s
 					WHERE s.company_id = c.company_id AND s.channel = 'whatsapp'
-					  AND s.destination = regexp_replace(c.phone, '\D', '', 'g')
+					  AND `+services.PhoneKeySQL("s.destination")+` = `+services.PhoneKeySQL("c.phone")+`
 				)
 				OR EXISTS (
 					SELECT 1 FROM contact_channel_consents consent
@@ -3068,7 +3112,7 @@ func CloseWidgetConversation(svc *services.Container) fiber.Handler {
 			return c.Status(fiber.StatusNotFound).JSON(fiber.Map{"error": "Conversation not found"})
 		}
 
-		if err := svc.Message.CloseConversation(body.ConversationID, companyID); err != nil {
+		if err := svc.Message.CloseConversation(body.ConversationID, companyID); err != nil && !errors.Is(err, services.ErrAlreadyResolved) {
 			return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": err.Error()})
 		}
 		_ = svc.Auth.RevokeWidgetSession(widgetID, body.ConversationID, body.VisitorID)
@@ -3252,6 +3296,9 @@ func createWidgetConversation(db *sql.DB, companyID, channelID, contactID, pageU
 		INSERT INTO conversations (id, company_id, contact_id, channel_id, status, priority, metadata, last_message_at)
 		VALUES ($1, $2, $3, $4, 'open', 'normal', $5, NOW())
 	`, conversationID, companyID, contactID, channelID, string(metadata))
+	if err == nil {
+		services.ApplyConversationSLA(db, companyID, conversationID)
+	}
 	return conversationID, err
 }
 
@@ -3478,6 +3525,15 @@ func CreateTag(svc *services.Container) fiber.Handler {
 			Color string `json:"color"`
 		}
 		c.BodyParser(&body)
+		body.Name = strings.TrimSpace(body.Name)
+		if body.Name == "" {
+			return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "Informe o nome da etiqueta"})
+		}
+		var exists bool
+		_ = svc.DB.QueryRow("SELECT EXISTS (SELECT 1 FROM tags WHERE company_id = $1 AND LOWER(TRIM(name)) = LOWER($2))", companyID, body.Name).Scan(&exists)
+		if exists {
+			return c.Status(fiber.StatusConflict).JSON(fiber.Map{"error": "Já existe uma etiqueta com este nome"})
+		}
 
 		if body.Color == "" {
 			body.Color = "#3B82F6"
@@ -3486,7 +3542,7 @@ func CreateTag(svc *services.Container) fiber.Handler {
 		id := uuid.New().String()
 		if _, err := svc.DB.Exec("INSERT INTO tags (id, company_id, name, color) VALUES ($1, $2, $3, $4)", id, companyID, body.Name, body.Color); err != nil {
 			log.Printf("[TAGS] failed to create tag: %v", err)
-			return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "Failed to create tag"})
+			return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "Não foi possível criar a etiqueta"})
 		}
 
 		return c.Status(fiber.StatusCreated).JSON(fiber.Map{"id": id, "name": body.Name, "color": body.Color})
@@ -3500,7 +3556,7 @@ func DeleteTag(svc *services.Container) fiber.Handler {
 
 		if _, err := svc.DB.Exec("DELETE FROM tags WHERE id = $1 AND company_id = $2", tagID, companyID); err != nil {
 			log.Printf("[TAGS] failed to delete tag %s: %v", tagID, err)
-			return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "Failed to delete tag"})
+			return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "Não foi possível excluir a etiqueta"})
 		}
 		return c.JSON(fiber.Map{"message": "Tag deleted"})
 	}
@@ -3554,7 +3610,7 @@ func CreateQuickReply(svc *services.Container) fiber.Handler {
 		}
 
 		if body.Shortcut == "" || body.Content == "" {
-			return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "Shortcut and content are required"})
+			return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "Atalho e conteúdo são obrigatórios"})
 		}
 
 		id := uuid.New().String()
@@ -3589,7 +3645,7 @@ func UpdateQuickReply(svc *services.Container) fiber.Handler {
 		}
 
 		if body.Shortcut == "" || body.Content == "" {
-			return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "Shortcut and content are required"})
+			return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "Atalho e conteúdo são obrigatórios"})
 		}
 
 		_, err := svc.DB.Exec(`

@@ -16,12 +16,16 @@ import (
 //
 // name identifies the task in the log, e.g. "webhook".
 func Go(name string, fn func()) {
-	go func() {
-		defer func() {
-			if r := recover(); r != nil {
-				log.Printf("[PANIC] %s: %v\n%s", name, r, debug.Stack())
-			}
-		}()
-		fn()
+	go Run(name, fn)
+}
+
+// Run calls fn here, with the same protection, for loops that must go on to
+// the next item after one of them panics.
+func Run(name string, fn func()) {
+	defer func() {
+		if r := recover(); r != nil {
+			log.Printf("[PANIC] %s: %v\n%s", name, r, debug.Stack())
+		}
 	}()
+	fn()
 }

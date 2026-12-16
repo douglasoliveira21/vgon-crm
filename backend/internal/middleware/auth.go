@@ -214,7 +214,8 @@ func CSRFMiddleware(frontendURL string) fiber.Handler {
 		}
 		path := c.Path()
 		if strings.HasPrefix(path, "/api/webhooks/") ||
-			strings.HasPrefix(path, "/api/widget/") {
+			strings.HasPrefix(path, "/api/widget/") ||
+			path == "/api/marketing/unsubscribe" { // signed link, opened outside the CRM
 			return c.Next()
 		}
 		if strings.EqualFold(c.Get("Sec-Fetch-Site"), "cross-site") {
@@ -228,39 +229,64 @@ func CSRFMiddleware(frontendURL string) fiber.Handler {
 	}
 }
 
-// ConversationAccess limits agents and supervisors to their allowed conversations.
+// RestrictedConversations tells whether a role sees only part of the company's
+// conversations.
+func RestrictedConversations(roleSlug string) bool {
+	return roleSlug == "agent" || roleSlug == "supervisor" || roleSlug == "sales"
+}
+
+// ConversationVisibilitySQL is the one rule for what a restricted role may see,
+// as a condition on the conversations table called alias; the user id is the
+// parameter $argIdx. A supervisor sees the supervised teams plus what is
+// assigned to them; the others see their own and the queues they belong to.
+func ConversationVisibilitySQL(roleSlug, alias string, argIdx int) string {
+	if roleSlug == "supervisor" {
+		return fmt.Sprintf(`(
+			%[1]s.assigned_to = $%[2]d
+			OR EXISTS (
+				SELECT 1 FROM team_users visible_tu
+				WHERE visible_tu.team_id = %[1]s.team_id AND visible_tu.user_id = $%[2]d AND COALESCE(visible_tu.is_supervisor, false) = true
+			)
+		)`, alias, argIdx)
+	}
+	return fmt.Sprintf(`(
+		%[1]s.assigned_to = $%[2]d
+		OR (%[1]s.assigned_to IS NULL AND %[1]s.team_id IS NOT NULL AND EXISTS (
+			SELECT 1 FROM team_users visible_tu WHERE visible_tu.team_id = %[1]s.team_id AND visible_tu.user_id = $%[2]d
+		))
+		OR (%[1]s.assigned_to IS NULL AND %[1]s.team_id IS NULL)
+	)`, alias, argIdx)
+}
+
+func conversationAllowed(db *sql.DB, conversationID, companyID, userID, roleSlug string) (bool, error) {
+	query := `SELECT EXISTS (SELECT 1 FROM conversations conv WHERE conv.id = $1 AND conv.company_id = $2`
+	args := []interface{}{conversationID, companyID}
+	if RestrictedConversations(roleSlug) {
+		query += " AND " + ConversationVisibilitySQL(roleSlug, "conv", 3)
+		args = append(args, userID)
+	}
+	var allowed bool
+	err := db.QueryRow(query+")", args...).Scan(&allowed)
+	return allowed, err
+}
+
+// CheckConversationAccess decides with the current data, without the cache
+// CanAccessConversation uses for realtime delivery.
+func CheckConversationAccess(db *sql.DB, conversationID, companyID, userID, roleSlug string) bool {
+	allowed, err := conversationAllowed(db, conversationID, companyID, userID, roleSlug)
+	return err == nil && allowed
+}
+
+// ConversationAccess limits restricted roles to their allowed conversations.
 func ConversationAccess(db *sql.DB) fiber.Handler {
 	return func(c *fiber.Ctx) error {
 		roleSlug, _ := c.Locals("role_slug").(string)
-		if roleSlug != "agent" && roleSlug != "supervisor" {
+		if !RestrictedConversations(roleSlug) {
 			return c.Next()
 		}
 		companyID, _ := c.Locals("company_id").(string)
 		userID, _ := c.Locals("user_id").(string)
-		conversationID := c.Params("id")
-		var allowed bool
-		query := `
-			SELECT EXISTS (
-				SELECT 1 FROM conversations conv
-				WHERE conv.id = $1 AND conv.company_id = $2
-				  AND `
-		if roleSlug == "supervisor" {
-			query += `(
-				conv.team_id IS NOT NULL AND EXISTS (
-					SELECT 1 FROM team_users tu WHERE tu.team_id = conv.team_id AND tu.user_id = $3 AND COALESCE(tu.is_supervisor, false) = true
-				)
-			)`
-		} else {
-			query += `(
-					conv.assigned_to = $3
-					OR (conv.assigned_to IS NULL AND conv.team_id IS NOT NULL AND EXISTS (
-						SELECT 1 FROM team_users tu WHERE tu.team_id = conv.team_id AND tu.user_id = $3
-					))
-					OR (conv.assigned_to IS NULL AND conv.team_id IS NULL)
-				  )`
-		}
-		query += `)`
-		err := db.QueryRow(query, conversationID, companyID, userID).Scan(&allowed)
+		allowed, err := conversationAllowed(db, c.Params("id"), companyID, userID, roleSlug)
 		if err != nil || !allowed {
 			return c.Status(fiber.StatusForbidden).JSON(fiber.Map{"error": "Você não tem acesso a esta conversa"})
 		}
@@ -322,44 +348,13 @@ func CanAccessConversation(db *sql.DB, conversationID, companyID, userID, roleSl
 		return allowed
 	}
 
-	if roleSlug != "agent" && roleSlug != "supervisor" {
-		var allowed bool
-		// A failure here denies access, which silently drops the message for
-		// that client, so make it visible instead of guessing — and don't
-		// cache it, so a transient error doesn't stick for the whole TTL.
-		if err := db.QueryRow(`SELECT EXISTS (
-			SELECT 1 FROM conversations WHERE id = $1 AND company_id = $2
-		)`, conversationID, companyID).Scan(&allowed); err != nil {
-			log.Printf("[ACCESS] conversation check failed for %s/%s: %v", conversationID, userID, err)
-			return false
-		}
-		cacheConversationAccess(cacheKey, allowed)
-		return allowed
-	}
-
-	var allowed bool
-	if roleSlug == "supervisor" {
-		_ = db.QueryRow(`SELECT EXISTS (
-			SELECT 1 FROM conversations conv
-			WHERE conv.id = $1 AND conv.company_id = $2
-			  AND conv.team_id IS NOT NULL
-			  AND EXISTS (
-				SELECT 1 FROM team_users tu
-				WHERE tu.team_id = conv.team_id AND tu.user_id = $3
-				  AND COALESCE(tu.is_supervisor, false) = true
-			  )
-		)`, conversationID, companyID, userID).Scan(&allowed)
-	} else {
-		_ = db.QueryRow(`SELECT EXISTS (
-			SELECT 1 FROM conversations conv
-			WHERE conv.id = $1 AND conv.company_id = $2 AND (
-				conv.assigned_to = $3
-				OR (conv.assigned_to IS NULL AND conv.team_id IS NOT NULL AND EXISTS (
-					SELECT 1 FROM team_users tu WHERE tu.team_id = conv.team_id AND tu.user_id = $3
-				))
-				OR (conv.assigned_to IS NULL AND conv.team_id IS NULL)
-			)
-		)`, conversationID, companyID, userID).Scan(&allowed)
+	// A failure here denies access, which silently drops the message for
+	// that client, so make it visible instead of guessing — and don't
+	// cache it, so a transient error doesn't stick for the whole TTL.
+	allowed, err := conversationAllowed(db, conversationID, companyID, userID, roleSlug)
+	if err != nil {
+		log.Printf("[ACCESS] conversation check failed for %s/%s: %v", conversationID, userID, err)
+		return false
 	}
 	cacheConversationAccess(cacheKey, allowed)
 	return allowed

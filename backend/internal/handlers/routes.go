@@ -38,6 +38,7 @@ func SetupRoutes(app *fiber.App, svc *services.Container, wsHub *websocket.Hub) 
 	api.Post("/webhooks/evolution/:instanceName", HandleEvolutionWebhook(svc))
 	api.Post("/webhooks/email/events", HandleEmailDeliveryEvent(svc))
 	api.Get("/marketing/unsubscribe", HandleMarketingUnsubscribe(svc))
+	api.Post("/marketing/unsubscribe", HandleMarketingUnsubscribe(svc))
 
 	// ============================================
 	// Widget Public Routes (CORS open - widget can be embedded on any site)
@@ -157,12 +158,12 @@ func SetupRoutes(app *fiber.App, svc *services.Container, wsHub *websocket.Hub) 
 	// Teams
 	teams := protected.Group("/teams", middleware.RBACMiddleware("teams.view"))
 	teams.Get("/", GetTeams(svc))
-	teams.Post("/", middleware.DenyRoles("agent", "supervisor"), CreateTeam(svc))
-	teams.Put("/:id", middleware.DenyRoles("agent", "supervisor"), UpdateTeam(svc))
-	teams.Delete("/:id", middleware.DenyRoles("agent", "supervisor"), DeleteTeam(svc))
+	teams.Post("/", middleware.DenyRoles("agent", "supervisor", "sales"), CreateTeam(svc))
+	teams.Put("/:id", middleware.DenyRoles("agent", "supervisor", "sales"), UpdateTeam(svc))
+	teams.Delete("/:id", middleware.DenyRoles("agent", "supervisor", "sales"), DeleteTeam(svc))
 	teams.Get("/:id/members", middleware.DenyRoles("agent"), middleware.SupervisorTeamAccess(svc.DB), GetTeamMembers(svc))
-	teams.Post("/:id/members", middleware.DenyRoles("agent"), middleware.SupervisorTeamAccess(svc.DB), AddTeamMember(svc))
-	teams.Delete("/:id/members/:userId", middleware.DenyRoles("agent", "supervisor"), RemoveTeamMember(svc))
+	teams.Post("/:id/members", middleware.DenyRoles("agent", "sales"), middleware.SupervisorTeamAccess(svc.DB), AddTeamMember(svc))
+	teams.Delete("/:id/members/:userId", middleware.DenyRoles("agent", "supervisor", "sales"), RemoveTeamMember(svc))
 
 	// Channels
 	// Whoever starts conversations or sends campaigns has to pick a channel,

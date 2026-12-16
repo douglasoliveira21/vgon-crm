@@ -418,13 +418,11 @@ func runRetentionPolicy(ctx context.Context, db *sql.DB, companyID string) error
 func normalizeSuppressionDestination(channel, value string) string {
 	value = strings.TrimSpace(strings.ToLower(value))
 	if channel == "whatsapp" {
-		var digits strings.Builder
-		for _, r := range value {
-			if r >= '0' && r <= '9' {
-				digits.WriteRune(r)
-			}
+		phone := services.NormalizeEvolutionPhone(value)
+		if !services.ValidPhone(phone) {
+			return ""
 		}
-		return digits.String()
+		return phone
 	}
 	return value
 }
@@ -476,6 +474,8 @@ func unsubscribeURL(svc *services.Container, companyID, contactID string) string
 
 func HandleMarketingUnsubscribe(svc *services.Container) fiber.Handler {
 	return func(c *fiber.Ctx) error {
+		// Mail scanners and antivirus open every link of a message, so opening
+		// the page only asks; the button is what unsubscribes.
 		claims, valid := parseUnsubscribeToken(c.Query("token"), svc.Config.JWTSecret)
 		if !valid {
 			return c.Status(fiber.StatusBadRequest).Type("html", "utf-8").SendString(
@@ -490,6 +490,11 @@ func HandleMarketingUnsubscribe(svc *services.Container) fiber.Handler {
 		if err != nil {
 			return c.Status(404).Type("html", "utf-8").SendString(
 				"<!doctype html><html lang=\"pt-BR\"><body><h1>Contato não encontrado</h1></body></html>",
+			)
+		}
+		if c.Method() != fiber.MethodPost {
+			return c.Type("html", "utf-8").SendString(
+				"<!doctype html><html lang=\"pt-BR\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width\"><title>Cancelar inscrição</title></head><body style=\"font-family:Arial;padding:40px\"><h1>Cancelar inscrição</h1><p>Deseja parar de receber campanhas por e-mail desta empresa?</p><form method=\"post\"><button type=\"submit\" style=\"padding:12px 20px;font-size:16px\">Sim, cancelar inscrição</button></form></body></html>",
 			)
 		}
 		tx, err := svc.DB.Begin()

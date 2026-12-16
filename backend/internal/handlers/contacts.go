@@ -20,14 +20,9 @@ func GetDuplicateContacts(svc *services.Container) fiber.Handler {
 		rows, err := svc.DB.Query(`
 			WITH normalized AS (
 				SELECT id, name, phone, email,
-					NULLIF(regexp_replace(COALESCE(phone, ''), '\D', '', 'g'), '') AS normalized_phone,
+					NULLIF(`+services.PhoneKeySQL("phone")+`, '') AS normalized_phone,
 					NULLIF(LOWER(TRIM(COALESCE(email, ''))), '') AS normalized_email
 				FROM contacts WHERE company_id = $1
-			), duplicate_keys AS (
-				SELECT normalized_phone, normalized_email
-				FROM normalized
-				GROUP BY normalized_phone, normalized_email
-				HAVING COUNT(*) FILTER (WHERE normalized_phone IS NOT NULL OR normalized_email IS NOT NULL) > 1
 			)
 			SELECT n.id, COALESCE(n.name, ''), COALESCE(n.phone, ''), COALESCE(n.email, ''),
 			       COALESCE(n.normalized_phone, ''), COALESCE(n.normalized_email, '')
@@ -355,6 +350,12 @@ func UpdateContact(svc *services.Container) fiber.Handler {
 		contact, err := svc.Contact.UpdateContact(contactID, companyID, &req)
 		if errors.Is(err, services.ErrContactPhoneInUse) {
 			return c.Status(fiber.StatusConflict).JSON(fiber.Map{"error": err.Error()})
+		}
+		if errors.Is(err, services.ErrInvalidPhone) || errors.Is(err, services.ErrInvalidContactLink) {
+			return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": err.Error()})
+		}
+		if errors.Is(err, sql.ErrNoRows) {
+			return c.Status(fiber.StatusNotFound).JSON(fiber.Map{"error": "Contato não encontrado"})
 		}
 		if err != nil {
 			return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": err.Error()})

@@ -644,7 +644,7 @@ export default function ConversationsPage() {
 
   useEffect(() => {
     const handleNewMessage = async (data: Message) => {
-      if (user?.role_slug === 'agent' || user?.role_slug === 'supervisor') {
+      if (user?.role_slug === 'agent' || user?.role_slug === 'supervisor' || user?.role_slug === 'sales') {
         // The conversation is already visible to this agent/supervisor if it's already
         // loaded locally (the initial list fetch already applied visibility rules) —
         // skip the round-trip and only hit the API for a conversation we don't know yet.
@@ -779,11 +779,19 @@ export default function ConversationsPage() {
       }
     }
 
+    const handleMessageDeleted = (data: { conversation_id: string; message_id: string }) => {
+      if (selectedConv && data.conversation_id === selectedConv.id) {
+        setMessages((prev) => prev.filter((m) => m.id !== data.message_id))
+      }
+    }
+
+    wsService.on('message_deleted', handleMessageDeleted)
     wsService.on('new_message', handleNewMessage)
     wsService.on('message_status', handleMessageStatus)
     wsService.on('typing', handleTyping)
     wsService.on('conversation_update', handleConversationUpdate)
     return () => {
+      wsService.off('message_deleted', handleMessageDeleted)
       wsService.off('new_message', handleNewMessage)
       wsService.off('message_status', handleMessageStatus)
       wsService.off('typing', handleTyping)
@@ -901,7 +909,7 @@ export default function ConversationsPage() {
   const fetchUsers = async () => {
     try {
       const response = await api.get('/users')
-      setUsers(response.data.users || [])
+      setUsers((response.data.users || []).filter((item: any) => item.is_active !== false))
     } catch {}
   }
 
@@ -1375,8 +1383,8 @@ export default function ConversationsPage() {
       })
       setShowTransferModal(false)
       fetchConversations()
-    } catch {
-      toast.error('Erro ao transferir')
+    } catch (error: any) {
+      toast.error(error.response?.data?.error || 'Erro ao transferir')
     }
   }
 
@@ -1393,8 +1401,8 @@ export default function ConversationsPage() {
       })
       setShowTransferModal(false)
       fetchConversations()
-    } catch {
-      toast.error('Erro ao transferir')
+    } catch (error: any) {
+      toast.error(error.response?.data?.error || 'Erro ao transferir')
     }
   }
 
@@ -1738,7 +1746,7 @@ export default function ConversationsPage() {
   // Delete message
   const deleteMessage = async (msg: Message) => {
     setContextMenu(null)
-    if (!confirm('Apagar esta mensagem?')) return
+    if (!confirm('Apagar esta mensagem do sistema? No aparelho do cliente ela continua.')) return
 
     try {
       await api.delete(`/conversations/${msg.conversation_id}/messages/${msg.id}`)
@@ -1801,8 +1809,8 @@ export default function ConversationsPage() {
         setSelectedConv({ ...selectedConv, assigned_to: userId, assigned_to_name: selectedUser?.name || 'Atendente selecionado', status: 'in_progress' })
       }
       toast.success('Chat transferido')
-    } catch {
-      toast.error('Erro ao transferir')
+    } catch (error: any) {
+      toast.error(error.response?.data?.error || 'Erro ao transferir')
     }
   }
 
@@ -1822,8 +1830,8 @@ export default function ConversationsPage() {
         setSelectedConv({ ...selectedConv, team_id: teamId, team_name: selectedTeam?.name || 'Time selecionado' })
       }
       toast.success('Chat transferido para o time')
-    } catch {
-      toast.error('Erro ao transferir')
+    } catch (error: any) {
+      toast.error(error.response?.data?.error || 'Erro ao transferir')
     }
   }
 

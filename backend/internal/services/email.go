@@ -26,6 +26,7 @@ import (
 	"time"
 
 	"github.com/evocrm/backend/internal/config"
+	"github.com/evocrm/backend/internal/safe"
 	ws "github.com/evocrm/backend/internal/websocket"
 	"github.com/google/uuid"
 	"github.com/lib/pq"
@@ -99,7 +100,7 @@ func (s *EmailService) StartPeriodicSync() {
 	ticker := time.NewTicker(2 * time.Minute)
 	go func() {
 		for range ticker.C {
-			s.syncActiveChannels()
+			safe.Run("email-sync", s.syncActiveChannels)
 		}
 	}()
 }
@@ -122,9 +123,13 @@ func (s *EmailService) syncActiveChannels() {
 	for rows.Next() {
 		var channelID, companyID string
 		if rows.Scan(&channelID, &companyID) == nil {
-			if _, err := s.SyncChannel(companyID, channelID); err != nil {
-				log.Printf("[EMAIL] sync failed for channel %s: %v", channelID, err)
-			}
+			// One mailbox with a message that breaks the reader must not stop
+			// the others.
+			safe.Run("email-sync-channel", func() {
+				if _, err := s.SyncChannel(companyID, channelID); err != nil {
+					log.Printf("[EMAIL] sync failed for channel %s: %v", channelID, err)
+				}
+			})
 		}
 	}
 }
@@ -229,6 +234,7 @@ func (s *EmailService) SendReply(companyID, conversationID, content string) (str
 	}
 
 	var externalID string
+	previousToken := target.Settings.AccessToken
 	switch target.Settings.Provider {
 	case "gmail":
 		externalID, err = s.sendGmailReply(&target.Settings, target.ContactEmail, subject, content, target.ReplyTo)
@@ -237,13 +243,27 @@ func (s *EmailService) SendReply(companyID, conversationID, content string) (str
 	default:
 		externalID, err = sendSMTPReply(target.Settings, target.ContactEmail, subject, content, target.ReplyTo)
 	}
+	s.saveRefreshedToken(companyID, target.ChannelID, previousToken, target.Settings)
 	if err != nil {
 		return "", err
 	}
-
-	updatedSettings, _ := MarshalEmailSettings(target.Settings, s.cfg.JWTSecret)
-	_, _ = s.db.Exec("UPDATE channels SET settings = $1, updated_at = NOW() WHERE id = $2 AND company_id = $3", updatedSettings, target.ChannelID, companyID)
 	return externalID, nil
+}
+
+// saveRefreshedToken stores a renewed OAuth token even when the send that
+// renewed it failed: the provider may already have dropped the old one. Nothing
+// is written otherwise, so a reply cannot undo the progress of a running sync.
+func (s *EmailService) saveRefreshedToken(companyID, channelID, previousToken string, settings EmailChannelSettings) {
+	if settings.AccessToken == previousToken {
+		return
+	}
+	updatedSettings, err := MarshalEmailSettings(settings, s.cfg.JWTSecret)
+	if err == nil {
+		_, err = s.db.Exec("UPDATE channels SET settings = $1, updated_at = NOW() WHERE id = $2 AND company_id = $3", updatedSettings, channelID, companyID)
+	}
+	if err != nil {
+		log.Printf("[EMAIL] failed to save the renewed token of channel %s: %v", channelID, err)
+	}
 }
 
 func (s *EmailService) SendMarketingEmail(companyID, channelID, to, subject, content string) (string, error) {
@@ -274,7 +294,8 @@ func (s *EmailService) SendMarketingEmail(companyID, channelID, to, subject, con
 	if err != nil {
 		return "", fmt.Errorf("caixa de entrada de e-mail não encontrada")
 	}
-	if status != "connected" {
+	// 'error' is a sync that failed and will be tried again; sending may work.
+	if status != "connected" && status != "error" {
 		return "", fmt.Errorf("caixa de entrada de e-mail não conectada")
 	}
 
@@ -284,6 +305,7 @@ func (s *EmailService) SendMarketingEmail(companyID, channelID, to, subject, con
 	}
 
 	var externalID string
+	previousToken := settings.AccessToken
 	switch settings.Provider {
 	case "gmail":
 		externalID, err = s.sendGmailReply(&settings, to, subject, content, "")
@@ -292,12 +314,10 @@ func (s *EmailService) SendMarketingEmail(companyID, channelID, to, subject, con
 	default:
 		externalID, err = sendSMTPReply(settings, to, subject, content, "")
 	}
+	s.saveRefreshedToken(companyID, channelID, previousToken, settings)
 	if err != nil {
 		return "", err
 	}
-
-	updatedSettings, _ := MarshalEmailSettings(settings, s.cfg.JWTSecret)
-	_, _ = s.db.Exec("UPDATE channels SET settings = $1, updated_at = NOW() WHERE id = $2 AND company_id = $3", updatedSettings, channelID, companyID)
 	return externalID, nil
 }
 
@@ -954,6 +974,9 @@ func (s *EmailService) getOrCreateEmailConversation(companyID, contactID, channe
 		INSERT INTO conversations (id, company_id, contact_id, channel_id, status, subject, last_message_at)
 		VALUES ($1, $2, $3, $4, 'open', $5, NOW())
 	`, conversationID, companyID, contactID, channelID, subject)
+	if err == nil {
+		ApplyConversationSLA(s.db, companyID, conversationID)
+	}
 	return conversationID, true, false, err
 }
 
@@ -1085,7 +1108,13 @@ func fetchInboxEmails(settings EmailChannelSettings) ([]fetchedEmail, uint32, er
 	}
 	sort.Slice(uids, func(i, j int) bool { return uids[i] < uids[j] })
 	if settings.MaxImport > 0 && len(uids) > settings.MaxImport {
-		uids = uids[len(uids)-settings.MaxImport:]
+		if settings.LastUID == 0 {
+			// First import of a mailbox: only the most recent ones.
+			uids = uids[len(uids)-settings.MaxImport:]
+		} else {
+			// Oldest first; the next sync goes on from where this one stops.
+			uids = uids[:settings.MaxImport]
+		}
 	}
 
 	var emails []fetchedEmail
@@ -1142,7 +1171,7 @@ func sendIMAP(conn net.Conn, reader *bufio.Reader, tag, format string, args ...i
 	if len(lines) > 0 {
 		last = lines[len(lines)-1]
 	}
-	if !strings.Contains(strings.ToUpper(last), tag+" OK") {
+	if !strings.HasPrefix(strings.ToUpper(last), strings.ToUpper(tag)+" OK") {
 		return fmt.Errorf("IMAP command failed: %s", last)
 	}
 	return nil
@@ -1152,6 +1181,8 @@ func readIMAPUntil(reader *bufio.Reader, tag string) ([]string, error) {
 	lines, _, err := readIMAPResponseWithLiterals(reader, tag)
 	return lines, err
 }
+
+const maxIMAPLiteral = 30 * 1024 * 1024
 
 func readIMAPResponseWithLiterals(reader *bufio.Reader, tag string) ([]string, [][]byte, error) {
 	var lines []string
@@ -1169,8 +1200,13 @@ func readIMAPResponseWithLiterals(reader *bufio.Reader, tag string) ([]string, [
 		if matches := literalPattern.FindStringSubmatch(line); len(matches) == 2 {
 			size, _ := strconv.Atoi(matches[1])
 			if size > 0 {
-				buf := make([]byte, size)
+				// The size comes from the server: keep the beginning, where the
+				// text is, and throw the rest away.
+				buf := make([]byte, min(size, maxIMAPLiteral))
 				if _, err := io.ReadFull(reader, buf); err != nil {
+					return lines, literals, err
+				}
+				if _, err := io.CopyN(io.Discard, reader, int64(size-len(buf))); err != nil {
 					return lines, literals, err
 				}
 				literals = append(literals, buf)

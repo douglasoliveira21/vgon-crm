@@ -73,9 +73,9 @@ func (s *ContactService) GetContacts(companyID string, search string, limit, off
 	argIdx := 3
 
 	if search != "" {
-		countQuery += fmt.Sprintf(" AND (c.name ILIKE $%d OR c.phone ILIKE $%d OR c.email ILIKE $%d OR c.company_name ILIKE $%d OR cc.name ILIKE $%d)", argIdx, argIdx, argIdx, argIdx, argIdx)
-		args = append(args, "%"+search+"%")
-		argIdx++
+		countQuery += fmt.Sprintf(" AND (c.name ILIKE $%[1]d OR c.phone ILIKE $%[1]d OR c.email ILIKE $%[1]d OR c.company_name ILIKE $%[1]d OR cc.name ILIKE $%[1]d OR c.phone LIKE ANY($%[2]d))", argIdx, argIdx+1)
+		args = append(args, "%"+EscapeLike(search)+"%", pq.Array(PhoneSearchPatterns(search)))
+		argIdx += 2
 	}
 
 	var total int
@@ -96,9 +96,9 @@ func (s *ContactService) GetContacts(companyID string, search string, limit, off
 	dataArgIdx := 3
 
 	if search != "" {
-		query += fmt.Sprintf(" AND (c.name ILIKE $%d OR c.phone ILIKE $%d OR c.email ILIKE $%d OR c.company_name ILIKE $%d OR cc.name ILIKE $%d)", dataArgIdx, dataArgIdx, dataArgIdx, dataArgIdx, dataArgIdx)
-		dataArgs = append(dataArgs, "%"+search+"%")
-		dataArgIdx++
+		query += fmt.Sprintf(" AND (c.name ILIKE $%[1]d OR c.phone ILIKE $%[1]d OR c.email ILIKE $%[1]d OR c.company_name ILIKE $%[1]d OR cc.name ILIKE $%[1]d OR c.phone LIKE ANY($%[2]d))", dataArgIdx, dataArgIdx+1)
+		dataArgs = append(dataArgs, "%"+EscapeLike(search)+"%", pq.Array(PhoneSearchPatterns(search)))
+		dataArgIdx += 2
 	}
 
 	query += " ORDER BY LOWER(COALESCE(NULLIF(c.name, ''), NULLIF(c.phone, ''), NULLIF(c.email, ''), '')), c.created_at DESC"
@@ -187,9 +187,14 @@ func (s *ContactService) CreateContact(companyID string, req *CreateContactReque
 			// the partial unique phone index). Leaving it here meant only one
 			// contact without a phone could be created per company.
 			req.Phone = nil
+		} else if !ValidPhone(normalized) {
+			return nil, ErrInvalidPhone
 		} else {
 			req.Phone = &normalized
 		}
+	}
+	if err := s.checkCustomerCompany(companyID, req.CustomerCompanyID); err != nil {
+		return nil, err
 	}
 	if req.Email != nil {
 		email := strings.TrimSpace(*req.Email)
@@ -203,7 +208,7 @@ func (s *ContactService) CreateContact(companyID string, req *CreateContactReque
 	// this doesn't become the door that creates the second, split contact.
 	if req.Phone != nil && *req.Phone != "" {
 		if _, exists := FindContactIDByPhone(s.db, companyID, *req.Phone); exists {
-			return nil, fmt.Errorf("contact with this phone already exists")
+			return nil, ErrContactPhoneInUse
 		}
 	}
 
@@ -220,6 +225,10 @@ func (s *ContactService) CreateContact(companyID string, req *CreateContactReque
 	`, id, companyID, req.Name, req.Phone, req.Email, stringPtrValue(req.CustomerCompanyID), req.CompanyName, req.Position, req.City, req.State, req.Origin, req.Notes,
 		stringPtrValue(req.ConsentStatus), stringPtrValue(req.ConsentSource), stringPtrValue(req.ConsentText))
 	if err != nil {
+		var dbErr *pq.Error
+		if errors.As(err, &dbErr) && dbErr.Code == "23505" {
+			return nil, ErrContactPhoneInUse
+		}
 		return nil, fmt.Errorf("failed to create contact: %w", err)
 	}
 
@@ -229,11 +238,63 @@ func (s *ContactService) CreateContact(companyID string, req *CreateContactReque
 // ErrContactPhoneInUse is returned when the phone belongs to another contact.
 var ErrContactPhoneInUse = errors.New("Já existe outro contato com este telefone")
 
+// ErrInvalidContactLink is returned when the company or the attendant informed
+// does not belong to the tenant.
+var ErrInvalidContactLink = errors.New("Empresa ou responsável inválido")
+
+func (s *ContactService) checkCustomerCompany(companyID string, customerCompanyID *string) error {
+	if customerCompanyID == nil || *customerCompanyID == "" {
+		return nil
+	}
+	var owned bool
+	if err := s.db.QueryRow(`SELECT EXISTS (SELECT 1 FROM customer_companies WHERE id::text = $1 AND company_id = $2)`, *customerCompanyID, companyID).Scan(&owned); err != nil {
+		return err
+	}
+	if !owned {
+		return ErrInvalidContactLink
+	}
+	return nil
+}
+
 // UpdateContact updates an existing contact
 func (s *ContactService) UpdateContact(contactID, companyID string, req *UpdateContactRequest) (*models.Contact, error) {
 	if req.Phone != nil {
 		normalized := strings.TrimSpace(NormalizeEvolutionPhone(*req.Phone))
 		req.Phone = &normalized
+	}
+	if err := s.checkCustomerCompany(companyID, req.CustomerCompanyID); err != nil {
+		return nil, err
+	}
+	if req.AssignedTo != nil {
+		if *req.AssignedTo == "" {
+			req.AssignedTo = nil
+		} else {
+			var owned bool
+			if err := s.db.QueryRow(`SELECT EXISTS (SELECT 1 FROM users WHERE id::text = $1 AND company_id = $2)`, *req.AssignedTo, companyID).Scan(&owned); err != nil {
+				return nil, err
+			} else if !owned {
+				return nil, ErrInvalidContactLink
+			}
+		}
+	}
+	var currentPhone, currentCompany string
+	if err := s.db.QueryRow(`SELECT COALESCE(phone, ''), COALESCE(customer_company_id::text, '') FROM contacts WHERE id = $1 AND company_id = $2`, contactID, companyID).Scan(&currentPhone, &currentCompany); err != nil {
+		return nil, fmt.Errorf("contact not found: %w", err)
+	}
+	// Only a changed number is checked, so an old record can still be edited.
+	if req.Phone != nil && *req.Phone != "" && *req.Phone != currentPhone {
+		if !ValidPhone(*req.Phone) {
+			return nil, ErrInvalidPhone
+		}
+		// The unique index compares the exact digits and would let the same
+		// number in again with or without the "nono dígito".
+		var taken bool
+		if err := s.db.QueryRow(`SELECT EXISTS (SELECT 1 FROM contacts WHERE company_id = $1 AND id <> $2 AND phone IN ($3, $4))`,
+			companyID, contactID, *req.Phone, BrazilianPhoneNinthDigitVariant(*req.Phone)).Scan(&taken); err != nil {
+			return nil, err
+		} else if taken {
+			return nil, ErrContactPhoneInUse
+		}
 	}
 	_, err := s.db.Exec(`
 		UPDATE contacts SET
@@ -281,6 +342,9 @@ func (s *ContactService) UpdateContact(contactID, companyID string, req *UpdateC
 			return nil, ErrContactPhoneInUse
 		}
 		return nil, fmt.Errorf("failed to update contact: %w", err)
+	}
+	if req.CustomerCompanyID != nil && *req.CustomerCompanyID != currentCompany {
+		applyContactSLA(s.db, companyID, contactID)
 	}
 
 	return s.GetContactByID(contactID, companyID)

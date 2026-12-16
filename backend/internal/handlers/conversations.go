@@ -2,6 +2,7 @@ package handlers
 
 import (
 	"database/sql"
+	"errors"
 	"fmt"
 	"log"
 	"net/url"
@@ -9,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/evocrm/backend/internal/middleware"
 	"github.com/evocrm/backend/internal/safe"
 	"github.com/evocrm/backend/internal/services"
 	"github.com/gofiber/fiber/v2"
@@ -86,7 +88,7 @@ func StartConversation(svc *services.Container) fiber.Handler {
 		}
 
 		if body.Phone == "" {
-			return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "Phone is required"})
+			return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "Informe o telefone"})
 		}
 		// Normalize the same way incoming WhatsApp webhooks do — otherwise a
 		// conversation started manually here and the contact's real WhatsApp
@@ -95,23 +97,10 @@ func StartConversation(svc *services.Container) fiber.Handler {
 		// splitting the conversation: replies land in one, sent messages in
 		// the other.
 		body.Phone = services.NormalizeEvolutionPhone(body.Phone)
-
-		// Find or create contact
-		contactID, found := services.FindContactIDByPhone(svc.DB, companyID, body.Phone)
-		if !found {
-			contactID = uuid.New().String()
-			if _, err := svc.DB.Exec("INSERT INTO contacts (id, company_id, name, phone, origin) VALUES ($1, $2, $3, $4, 'manual')", contactID, companyID, body.Phone, body.Phone); err != nil {
-				log.Printf("[CONVERSATIONS] failed to create contact for company %s phone %s: %v", companyID, body.Phone, err)
-				return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "Failed to create contact"})
-			}
-		} else {
-			// Check if contact is blocked
-			var isBlocked bool
-			svc.DB.QueryRow("SELECT COALESCE(is_blocked, false) FROM contacts WHERE id = $1", contactID).Scan(&isBlocked)
-			if isBlocked {
-				return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "Este contato está bloqueado"})
-			}
+		if !services.ValidPhone(body.Phone) {
+			return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": services.ErrInvalidPhone.Error()})
 		}
+		roleSlug, _ := c.Locals("role_slug").(string)
 
 		var err error
 		channelID := body.ChannelID
@@ -149,6 +138,23 @@ func StartConversation(svc *services.Container) fiber.Handler {
 			}
 		}
 
+		// Find or create contact
+		contactID, found := services.FindContactIDByPhone(svc.DB, companyID, body.Phone)
+		if !found {
+			contactID = uuid.New().String()
+			if _, err := svc.DB.Exec("INSERT INTO contacts (id, company_id, name, phone, origin) VALUES ($1, $2, $3, $4, 'manual')", contactID, companyID, body.Phone, body.Phone); err != nil {
+				log.Printf("[CONVERSATIONS] failed to create contact for company %s phone %s: %v", companyID, body.Phone, err)
+				return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "Failed to create contact"})
+			}
+		} else {
+			// Check if contact is blocked
+			var isBlocked bool
+			svc.DB.QueryRow("SELECT COALESCE(is_blocked, false) FROM contacts WHERE id = $1", contactID).Scan(&isBlocked)
+			if isBlocked {
+				return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "Este contato está bloqueado"})
+			}
+		}
+
 		// Find or create conversation
 		var conversationID string
 		err = svc.DB.QueryRow(`
@@ -163,12 +169,26 @@ func StartConversation(svc *services.Container) fiber.Handler {
 		`, companyID, contactID, channelID).Scan(&conversationID)
 		if err != nil {
 			conversationID = uuid.New().String()
-			if _, err := svc.DB.Exec("INSERT INTO conversations (id, company_id, contact_id, channel_id, assigned_to, status, last_message_at, customer_company_id) VALUES ($1, $2, $3, $4, $5, 'in_progress', NOW(), (SELECT customer_company_id FROM contacts WHERE id = $3))",
-				conversationID, companyID, contactID, channelID, userID); err != nil {
+			// Kept in the supervisor's team, which is what still shows them
+			// the conversation after it is resolved.
+			supervisedTeam := ""
+			if roleSlug == "supervisor" {
+				_ = svc.DB.QueryRow(`
+					SELECT t.id FROM team_users tu JOIN teams t ON t.id = tu.team_id
+					WHERE tu.user_id = $1 AND t.company_id = $2 AND COALESCE(tu.is_supervisor, false)
+					ORDER BY t.created_at LIMIT 1
+				`, userID, companyID).Scan(&supervisedTeam)
+			}
+			if _, err := svc.DB.Exec("INSERT INTO conversations (id, company_id, contact_id, channel_id, assigned_to, status, last_message_at, customer_company_id, team_id) VALUES ($1, $2, $3, $4, $5, 'in_progress', NOW(), (SELECT customer_company_id FROM contacts WHERE id = $3), NULLIF($6, '')::uuid)",
+				conversationID, companyID, contactID, channelID, userID, supervisedTeam); err != nil {
 				log.Printf("[CONVERSATIONS] failed to create conversation for company %s contact %s: %v", companyID, contactID, err)
 				return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "Failed to create conversation"})
 			}
-			applyConversationSLA(svc.DB, companyID, conversationID)
+			services.ApplyConversationSLA(svc.DB, companyID, conversationID)
+		} else if !middleware.CheckConversationAccess(svc.DB, conversationID, companyID, userID, roleSlug) {
+			owner := "outro time"
+			_ = svc.DB.QueryRow(`SELECT u.name FROM conversations c JOIN users u ON u.id = c.assigned_to WHERE c.id = $1`, conversationID).Scan(&owner)
+			return c.Status(fiber.StatusConflict).JSON(fiber.Map{"error": "Este contato já está em atendimento com " + owner})
 		} else if err := svc.Message.AutoAssignIfUnassigned(conversationID, userID, companyID); err != nil {
 			log.Printf("[CONVERSATIONS] failed to auto-assign conversation %s: %v", conversationID, err)
 		}
@@ -212,35 +232,11 @@ func StartConversation(svc *services.Container) fiber.Handler {
 			if sendErr != nil {
 				return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": sendErr.Error()})
 			}
+			svc.Message.MarkFirstResponse(conversationID, companyID)
+			svc.Message.AnnounceSentMessage(companyID, conversationID, msgID, userID, body.Message)
 		}
 
 		return c.JSON(fiber.Map{"conversation_id": conversationID, "contact_id": contactID})
-	}
-}
-
-func applyConversationSLA(db *sql.DB, companyID, conversationID string) {
-	if _, err := db.Exec(`
-		WITH conversation_company AS (
-			SELECT conv.id, COALESCE(conv.customer_company_id, ct.customer_company_id) AS effective_company_id
-			FROM conversations conv
-			JOIN contacts ct ON ct.id = conv.contact_id
-			WHERE conv.id = $1 AND conv.company_id = $2
-		)
-		UPDATE conversations conv
-		SET customer_company_id = conversation_company.effective_company_id,
-		    first_response_due_at = CASE
-		      WHEN cc.id IS NULL THEN NULL
-		      ELSE conv.created_at + (cc.initial_response_sla_minutes || ' minutes')::interval
-		    END,
-		    resolution_due_at = CASE
-		      WHEN cc.id IS NULL THEN NULL
-		      ELSE conv.created_at + (cc.resolution_sla_minutes || ' minutes')::interval
-		    END
-		FROM conversation_company
-		LEFT JOIN customer_companies cc ON cc.id = conversation_company.effective_company_id
-		WHERE conv.id = conversation_company.id
-	`, conversationID, companyID); err != nil {
-		log.Printf("[CONVERSATIONS] failed to apply SLA for conversation %s company %s: %v", conversationID, companyID, err)
 	}
 }
 
@@ -260,7 +256,7 @@ func GetConversations(svc *services.Container) fiber.Handler {
 
 		visibilityUserID := ""
 		visibilityRole := ""
-		if roleSlug == "agent" || roleSlug == "supervisor" {
+		if middleware.RestrictedConversations(roleSlug) {
 			visibilityUserID = userID
 			visibilityRole = roleSlug
 		}
@@ -287,7 +283,7 @@ func GetMyConversations(svc *services.Container) fiber.Handler {
 
 		roleSlug, _ := c.Locals("role_slug").(string)
 		visibilityUserID := ""
-		if roleSlug == "agent" || roleSlug == "supervisor" {
+		if middleware.RestrictedConversations(roleSlug) {
 			visibilityUserID = userID
 		}
 		conversations, err := svc.Message.GetConversations(companyID, "", userID, "", "", false, limit, offset, "", "", visibilityUserID, roleSlug)
@@ -334,7 +330,7 @@ func AssignConversation(svc *services.Container) fiber.Handler {
 		}
 
 		if err := svc.Message.AssignConversation(conversationID, body.UserID, companyID); err != nil {
-			return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": err.Error()})
+			return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": err.Error()})
 		}
 
 		return c.JSON(fiber.Map{"message": "Conversation assigned"})
@@ -346,8 +342,7 @@ func UnassignConversation(svc *services.Container) fiber.Handler {
 		companyID := c.Locals("company_id").(string)
 		conversationID := c.Params("id")
 
-		_, err := svc.DB.Exec(`UPDATE conversations SET assigned_to = NULL, status = 'open', updated_at = NOW() WHERE id = $1 AND company_id = $2`, conversationID, companyID)
-		if err != nil {
+		if err := svc.Message.UnassignConversation(conversationID, companyID); err != nil {
 			return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": err.Error()})
 		}
 
@@ -370,7 +365,7 @@ func TransferConversation(svc *services.Container) fiber.Handler {
 		}
 
 		if err := svc.Message.TransferConversation(conversationID, companyID, body.UserID, body.TeamID, body.ClearTeam); err != nil {
-			return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": err.Error()})
+			return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": err.Error()})
 		}
 
 		// The dashboard counts transfers from the audit log.
@@ -393,7 +388,10 @@ func CloseConversation(svc *services.Container) fiber.Handler {
 		})
 		log.Printf("[WIDGET] Sent conversation_closed to widget:%s", conversationID)
 
-		if err := svc.Message.CloseConversation(conversationID, companyID); err != nil {
+		if err := svc.Message.CloseConversation(conversationID, companyID); errors.Is(err, services.ErrAlreadyResolved) {
+			// Closing twice must not move the date nor send the farewell again.
+			return c.JSON(fiber.Map{"message": "Conversation closed"})
+		} else if err != nil {
 			return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": err.Error()})
 		}
 
@@ -419,6 +417,9 @@ func LinkConversationCustomerCompany(svc *services.Container) fiber.Handler {
 		if body.CustomerCompanyID != nil {
 			customerCompanyID = *body.CustomerCompanyID
 		}
+		if customerCompanyID != "" && !belongsToCompany(svc.DB, "customer_companies", customerCompanyID, companyID) {
+			return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "Empresa inválida"})
+		}
 		_, err := svc.DB.Exec(`
 			UPDATE contacts SET customer_company_id = NULLIF($1, '')::uuid, updated_at = NOW()
 			WHERE id = (SELECT contact_id FROM conversations WHERE id = $2 AND company_id = $3)
@@ -434,7 +435,7 @@ func LinkConversationCustomerCompany(svc *services.Container) fiber.Handler {
 		if err != nil {
 			return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": err.Error()})
 		}
-		applyConversationSLA(svc.DB, companyID, conversationID)
+		services.ApplyConversationSLA(svc.DB, companyID, conversationID)
 		return c.JSON(fiber.Map{"message": "Empresa vinculada"})
 	}
 }
@@ -586,16 +587,6 @@ func SendTextMessage(svc *services.Container) fiber.Handler {
 				log.Printf("[CONVERSATIONS] failed to auto-assign conversation %s: %v", conversationID, err)
 			}
 		}
-		// A note is not an answer to the customer.
-		if !body.IsPrivate {
-			if _, err := svc.DB.Exec(`
-				UPDATE conversations SET first_response_at = COALESCE(first_response_at, NOW())
-				WHERE id = $1 AND company_id = $2
-			`, conversationID, companyID); err != nil {
-				log.Printf("[CONVERSATIONS] failed to update first_response_at for conversation %s: %v", conversationID, err)
-			}
-		}
-
 		// If not private, send through the conversation channel
 		if !body.IsPrivate {
 			var channelType string
@@ -678,6 +669,11 @@ func SendTextMessage(svc *services.Container) fiber.Handler {
 					}
 				}
 			}
+		}
+
+		// A note, or a message that could not be sent, is not an answer.
+		if !body.IsPrivate {
+			svc.Message.MarkFirstResponse(conversationID, companyID)
 		}
 
 		// Save reply-to info if replying
@@ -857,6 +853,7 @@ func SendMediaMessage(svc *services.Container) fiber.Handler {
 		if sendErr != nil {
 			return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": sendErr.Error()})
 		}
+		svc.Message.MarkFirstResponse(conversationID, companyID)
 		if webchat {
 			pushMediaToWidget(svc, conversationID, companyID, userID, msgID, content, body.MediaType)
 		}
@@ -968,6 +965,7 @@ func SendAudioMessage(svc *services.Container) fiber.Handler {
 		if sendErr != nil {
 			return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": sendErr.Error()})
 		}
+		svc.Message.MarkFirstResponse(conversationID, companyID)
 		if webchat {
 			pushMediaToWidget(svc, conversationID, companyID, userID, msgID, "🎵 Áudio", "audio")
 		}
@@ -989,21 +987,25 @@ func DeleteMessage(svc *services.Container) fiber.Handler {
 		companyID := c.Locals("company_id").(string)
 		userID := c.Locals("user_id").(string)
 		roleSlug, _ := c.Locals("role_slug").(string)
+		conversationID := c.Params("id")
 		msgID := c.Params("msgId")
 
+		// The access check covered the conversation of the address, so the
+		// message has to belong to it.
+		var senderID sql.NullString
+		if err := svc.DB.QueryRow("SELECT sender_id FROM messages WHERE id = $1 AND conversation_id = $2 AND company_id = $3", msgID, conversationID, companyID).Scan(&senderID); err != nil {
+			return c.Status(fiber.StatusNotFound).JSON(fiber.Map{"error": "Mensagem não encontrada"})
+		}
 		// Only allow deleting own messages (unless admin/supervisor)
-		if roleSlug != "admin" && roleSlug != "super-admin" && roleSlug != "supervisor" {
-			var senderID *string
-			svc.DB.QueryRow("SELECT sender_id FROM messages WHERE id = $1 AND company_id = $2", msgID, companyID).Scan(&senderID)
-			if senderID == nil || *senderID != userID {
-				return c.Status(fiber.StatusForbidden).JSON(fiber.Map{"error": "Você só pode apagar suas próprias mensagens"})
-			}
+		if roleSlug != "admin" && roleSlug != "super-admin" && roleSlug != "supervisor" && senderID.String != userID {
+			return c.Status(fiber.StatusForbidden).JSON(fiber.Map{"error": "Você só pode apagar suas próprias mensagens"})
 		}
 
-		_, err := svc.DB.Exec("DELETE FROM messages WHERE id = $1 AND company_id = $2", msgID, companyID)
-		if err != nil {
-			return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "Failed to delete message"})
+		if _, err := svc.DB.Exec("DELETE FROM messages WHERE id = $1 AND conversation_id = $2 AND company_id = $3", msgID, conversationID, companyID); err != nil {
+			log.Printf("[CONVERSATIONS] failed to delete message %s: %v", msgID, err)
+			return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "Não foi possível apagar a mensagem"})
 		}
+		svc.WSHub.BroadcastToCompany(companyID, "message_deleted", map[string]interface{}{"conversation_id": conversationID, "message_id": msgID})
 
 		return c.JSON(fiber.Map{"message": "Message deleted"})
 	}

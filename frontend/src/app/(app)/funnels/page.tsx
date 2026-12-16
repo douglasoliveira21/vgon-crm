@@ -4,7 +4,8 @@ import { useEffect, useState } from 'react'
 import api from '@/lib/api'
 import { useQuery } from '@tanstack/react-query'
 import toast from 'react-hot-toast'
-import { Plus, DollarSign, Users, Trash2, Trophy, Undo2, X } from 'lucide-react'
+import { Plus, DollarSign, Users, Pencil, Trash2, Trophy, Undo2, X } from 'lucide-react'
+import { useAuthStore } from '@/store/auth'
 
 interface FunnelStage {
   id: string
@@ -37,7 +38,13 @@ interface Deal {
   assigned_to_name?: string
 }
 
+// Roles that may only look at the funnel; the server refuses their changes.
+const VIEW_ONLY_ROLES = ['agent', 'finance']
+
 export default function FunnelsPage() {
+  const { user } = useAuthStore()
+  const canEdit = !!user && !VIEW_ONLY_ROLES.includes(user.role_slug)
+  const [editingDeal, setEditingDeal] = useState<Deal | null>(null)
   const [selectedFunnelId, setSelectedFunnelId] = useState('')
   const [showCreateFunnel, setShowCreateFunnel] = useState(false)
   const [showCreateDeal, setShowCreateDeal] = useState(false)
@@ -91,8 +98,21 @@ export default function FunnelsPage() {
       setShowCreateDeal(false)
       fetchDealsQuery()
       fetchFunnels()
-    } catch {
-      toast.error('Erro ao criar')
+    } catch (error: any) {
+      toast.error(error.response?.data?.error || 'Erro ao criar')
+    }
+  }
+
+  const updateDeal = async (data: { title: string; value: number }) => {
+    if (!editingDeal) return
+    try {
+      await api.put(`/deals/${editingDeal.id}`, { title: data.title, value: data.value })
+      toast.success('Oportunidade atualizada')
+      setEditingDeal(null)
+      fetchDealsQuery()
+      fetchFunnels()
+    } catch (error: any) {
+      toast.error(error.response?.data?.error || 'Erro ao salvar a oportunidade')
     }
   }
 
@@ -179,12 +199,12 @@ export default function FunnelsPage() {
                 {funnel.name}
               </button>
             ))}
-            <button
+            {canEdit && <button
               onClick={() => setShowCreateFunnel(true)}
               className="px-3 py-1.5 rounded-lg text-sm font-medium text-gray-400 hover:text-gray-600 hover:bg-gray-100"
             >
               + Novo funil
-            </button>
+            </button>}
           </div>
         </div>
         <div className="flex items-center gap-4">
@@ -194,7 +214,7 @@ export default function FunnelsPage() {
               R$ {totalValue.toLocaleString('pt-BR', { minimumFractionDigits: 2 })}
             </p>
           </div>
-          {selectedFunnel && (
+          {canEdit && selectedFunnel && (
             <button
               onClick={() => deleteFunnel(selectedFunnel.id)}
               className="p-2 text-gray-400 hover:text-red-500 rounded-lg hover:bg-red-50"
@@ -247,18 +267,31 @@ export default function FunnelsPage() {
                     {stageDeals.map((deal) => (
                       <div
                         key={deal.id}
-                        draggable
+                        draggable={canEdit}
                         onDragStart={() => handleDragStart(deal.id)}
-                        className="bg-white rounded-lg border border-gray-100 p-3 shadow-sm hover:shadow-md transition-shadow cursor-grab active:cursor-grabbing"
+                        className="bg-white rounded-lg border border-gray-100 p-3 shadow-sm hover:shadow-md transition-shadow"
+                        style={canEdit ? { cursor: 'grab' } : undefined}
                       >
                         <div className="flex items-start justify-between">
                           <h4 className="text-sm font-medium text-gray-900 flex-1">{deal.title}</h4>
-                          <button
-                            onClick={() => deleteDeal(deal.id)}
-                            className="p-1 text-gray-300 hover:text-red-500"
-                          >
-                            <X size={12} />
-                          </button>
+                          {canEdit && <>
+                            <button
+                              onClick={() => setEditingDeal(deal)}
+                              className="p-1 text-gray-300 hover:text-primary-600"
+                              title="Editar oportunidade"
+                              aria-label={`Editar ${deal.title}`}
+                            >
+                              <Pencil size={12} />
+                            </button>
+                            <button
+                              onClick={() => deleteDeal(deal.id)}
+                              className="p-1 text-gray-300 hover:text-red-500"
+                              title="Remover oportunidade"
+                              aria-label={`Remover ${deal.title}`}
+                            >
+                              <X size={12} />
+                            </button>
+                          </>}
                         </div>
                         {deal.contact_name && (
                           <p className="text-xs text-gray-500 flex items-center gap-1 mt-1">
@@ -275,13 +308,13 @@ export default function FunnelsPage() {
                             <span className="inline-flex items-center gap-1 rounded-full bg-green-100 px-2 py-0.5 text-xs font-medium text-green-700">
                               <Trophy size={10} /> Venda ganha
                             </span>
-                            {!stage.is_won && (
+                            {canEdit && !stage.is_won && (
                               <button onClick={() => setDealWon(deal.id, false)} className="inline-flex items-center gap-1 text-xs text-gray-400 hover:text-gray-600">
                                 <Undo2 size={10} /> Reabrir
                               </button>
                             )}
                           </div>
-                        ) : deal.status === 'open' && (
+                        ) : canEdit && deal.status === 'open' && (
                           <button onClick={() => setDealWon(deal.id, true)} className="mt-2 inline-flex items-center gap-1 text-xs font-medium text-green-600 hover:text-green-700">
                             <Trophy size={10} /> Marcar como ganha
                           </button>
@@ -300,12 +333,12 @@ export default function FunnelsPage() {
                     ))}
 
                     {/* Add card button */}
-                    <button
+                    {canEdit && <button
                       onClick={() => { setTargetStageId(stage.id); setShowCreateDeal(true) }}
                       className="w-full p-2 border border-dashed border-gray-300 rounded-lg text-gray-400 text-xs hover:border-primary-400 hover:text-primary-500 transition-colors"
                     >
                       + Adicionar
-                    </button>
+                    </button>}
                   </div>
                 </div>
               )
@@ -319,9 +352,9 @@ export default function FunnelsPage() {
           <div className="text-center">
             <DollarSign size={40} className="text-gray-300 mx-auto mb-4" />
             <p className="text-gray-500 mb-4">Nenhum funil criado</p>
-            <button onClick={() => setShowCreateFunnel(true)} className="btn-primary inline-flex">
+            {canEdit && <button onClick={() => setShowCreateFunnel(true)} className="btn-primary inline-flex">
               <Plus size={18} /> Criar primeiro funil
-            </button>
+            </button>}
           </div>
         </div>
       )}
@@ -336,9 +369,17 @@ export default function FunnelsPage() {
 
       {/* Create Deal Modal */}
       {showCreateDeal && (
-        <CreateDealModal
+        <DealModal
           onClose={() => setShowCreateDeal(false)}
-          onCreated={createDeal}
+          onSaved={createDeal}
+        />
+      )}
+      {editingDeal && (
+        <DealModal
+          key={editingDeal.id}
+          deal={editingDeal}
+          onClose={() => setEditingDeal(null)}
+          onSaved={updateDeal}
         />
       )}
     </div>
@@ -458,9 +499,9 @@ function CreateFunnelModal({ onClose, onCreated }: { onClose: () => void; onCrea
   )
 }
 
-function CreateDealModal({ onClose, onCreated }: { onClose: () => void; onCreated: (data: any) => void }) {
-  const [title, setTitle] = useState('')
-  const [value, setValue] = useState('')
+function DealModal({ deal, onClose, onSaved }: { deal?: Deal; onClose: () => void; onSaved: (data: any) => void }) {
+  const [title, setTitle] = useState(deal?.title || '')
+  const [value, setValue] = useState(deal?.value ? String(deal.value) : '')
   const [contactSearch, setContactSearch] = useState('')
   const [selectedContact, setSelectedContact] = useState<{id: string; name: string; phone: string} | null>(null)
   const [showContactResults, setShowContactResults] = useState(false)
@@ -483,7 +524,7 @@ function CreateDealModal({ onClose, onCreated }: { onClose: () => void; onCreate
     <div className="fixed inset-0 bg-black/50 flex items-center justify-center z-50 p-4">
       <div className="bg-white rounded-2xl p-6 w-full max-w-md">
         <div className="flex items-center justify-between mb-4">
-          <h3 className="text-lg font-semibold text-gray-900">Nova oportunidade</h3>
+          <h3 className="text-lg font-semibold text-gray-900">{deal ? 'Editar oportunidade' : 'Nova oportunidade'}</h3>
           <button onClick={onClose} className="text-gray-400 hover:text-gray-600"><X size={20} /></button>
         </div>
 
@@ -502,13 +543,16 @@ function CreateDealModal({ onClose, onCreated }: { onClose: () => void; onCreate
             <label className="block text-sm font-medium text-gray-700 mb-1">Valor (R$)</label>
             <input
               type="number"
+              min="0"
+              step="0.01"
               value={value}
               onChange={(e) => setValue(e.target.value)}
               className="input"
               placeholder="0,00"
             />
           </div>
-          <div className="relative">
+          {deal?.contact_name && <p className="text-sm text-gray-500">Contato: {deal.contact_name}</p>}
+          {!deal && <div className="relative">
             <label className="block text-sm font-medium text-gray-700 mb-1">Contato</label>
             {selectedContact ? (
               <div className="flex items-center justify-between p-2 bg-green-50 border border-green-200 rounded-lg">
@@ -549,13 +593,13 @@ function CreateDealModal({ onClose, onCreated }: { onClose: () => void; onCreate
                 )}
               </>
             )}
-          </div>
+          </div>}
         </div>
 
         <div className="flex gap-3 mt-6">
           <button onClick={onClose} className="btn-secondary flex-1">Cancelar</button>
           <button
-            onClick={() => onCreated({
+            onClick={() => onSaved({
               title,
               value: parseFloat(value) || 0,
               contact_id: selectedContact?.id || '',
@@ -564,7 +608,7 @@ function CreateDealModal({ onClose, onCreated }: { onClose: () => void; onCreate
             disabled={!title.trim()}
             className="btn-primary flex-1"
           >
-            Criar
+            {deal ? 'Salvar' : 'Criar'}
           </button>
         </div>
       </div>

@@ -265,10 +265,17 @@ func ExportCustomerCompanySLAReport(svc *services.Container) fiber.Handler {
 		rows, err := svc.DB.Query(`
 			SELECT cc.name, COALESCE(cc.cnpj,''), COALESCE(ct.name,''), COALESCE(ct.phone,''), conv.id,
 			       conv.created_at, conv.first_response_at, conv.resolved_at,
-			       ROUND(COALESCE(EXTRACT(EPOCH FROM (conv.first_response_at - conv.created_at))/60, 0))::int AS first_minutes,
-			       ROUND(COALESCE(EXTRACT(EPOCH FROM (conv.resolved_at - conv.created_at))/60, 0))::int AS resolution_minutes,
-			       CASE WHEN conv.first_response_at IS NOT NULL AND conv.first_response_due_at IS NOT NULL AND conv.first_response_at <= conv.first_response_due_at THEN 'sim' ELSE 'nao' END AS first_sla_ok,
-			       CASE WHEN conv.resolved_at IS NOT NULL AND conv.resolution_due_at IS NOT NULL AND conv.resolved_at <= conv.resolution_due_at THEN 'sim' ELSE 'nao' END AS resolution_sla_ok
+			       COALESCE(ROUND(EXTRACT(EPOCH FROM (conv.first_response_at - conv.created_at))/60)::text, ''),
+			       COALESCE(ROUND(EXTRACT(EPOCH FROM (conv.resolved_at - conv.created_at))/60)::text, ''),
+			       CASE WHEN conv.first_response_due_at IS NULL THEN 'sem prazo'
+			            WHEN COALESCE(conv.first_response_at, NOW()) > conv.first_response_due_at THEN 'não'
+			            WHEN conv.first_response_at IS NOT NULL THEN 'sim'
+			            WHEN conv.status = 'resolved' THEN 'sem resposta'
+			            ELSE 'em andamento' END,
+			       CASE WHEN conv.resolution_due_at IS NULL THEN 'sem prazo'
+			            WHEN COALESCE(conv.resolved_at, NOW()) > conv.resolution_due_at THEN 'não'
+			            WHEN conv.resolved_at IS NOT NULL THEN 'sim'
+			            ELSE 'em andamento' END
 			FROM conversations conv
 			JOIN contacts ct ON conv.contact_id = ct.id
 			JOIN customer_companies cc ON COALESCE(conv.customer_company_id, ct.customer_company_id) = cc.id
@@ -282,22 +289,55 @@ func ExportCustomerCompanySLAReport(svc *services.Container) fiber.Handler {
 
 		c.Set("Content-Type", "text/csv; charset=utf-8")
 		c.Set("Content-Disposition", "attachment; filename=relatorio-sla-empresas.csv")
+		// What Excel in Portuguese needs to open the file directly: the mark
+		// that tells it is UTF-8 and the semicolon as separator.
+		_, _ = c.Response().BodyWriter().Write([]byte("\uFEFF"))
 		writer := csv.NewWriter(c.Response().BodyWriter())
+		writer.Comma = ';'
 		_ = writer.Write([]string{"empresa", "cnpj", "contato", "telefone", "conversa", "inicio", "primeira_resposta", "resolucao", "min_primeira_resposta", "min_resolucao", "sla_inicial_ok", "sla_resolucao_ok"})
 		for rows.Next() {
-			var companyName, cnpj, contactName, phone, convID, firstOK, resolutionOK string
-			var createdAt time.Time
-			var firstResponseAt, resolvedAt sql.NullTime
-			var firstMinutes, resolutionMinutes int
-			rows.Scan(&companyName, &cnpj, &contactName, &phone, &convID, &createdAt, &firstResponseAt, &resolvedAt, &firstMinutes, &resolutionMinutes, &firstOK, &resolutionOK)
+			var companyName, cnpj, contactName, phone, convID, firstMinutes, resolutionMinutes, firstOK, resolutionOK string
+			var createdAt, firstResponseAt, resolvedAt sql.NullTime
+			if err := rows.Scan(&companyName, &cnpj, &contactName, &phone, &convID, &createdAt, &firstResponseAt, &resolvedAt, &firstMinutes, &resolutionMinutes, &firstOK, &resolutionOK); err != nil {
+				log.Printf("[CUSTOMER_COMPANIES] failed to read SLA report row: %v", err)
+				continue
+			}
 			_ = writer.Write([]string{
-				companyName, cnpj, contactName, phone, convID, createdAt.Format(time.RFC3339),
-				formatNullTime(firstResponseAt), formatNullTime(resolvedAt), fmt.Sprint(firstMinutes), fmt.Sprint(resolutionMinutes), firstOK, resolutionOK,
+				csvText(companyName), csvText(cnpj), csvText(contactName), reportPhone(phone), convID, reportTime(createdAt),
+				reportTime(firstResponseAt), reportTime(resolvedAt), firstMinutes, resolutionMinutes, firstOK, resolutionOK,
 			})
 		}
 		writer.Flush()
 		return nil
 	}
+}
+
+// csvText keeps a name typed by a customer from being run as a formula.
+func csvText(value string) string {
+	if value != "" && strings.ContainsRune("=+-@\t\r", rune(value[0])) {
+		return "'" + value
+	}
+	return value
+}
+
+// reportPhone formats the number so Excel does not turn it into 5,53E+12.
+func reportPhone(phone string) string {
+	if strings.HasPrefix(phone, "55") && (len(phone) == 12 || len(phone) == 13) {
+		number := phone[4:]
+		return "(" + phone[2:4] + ") " + number[:len(number)-4] + "-" + number[len(number)-4:]
+	}
+	return csvText(phone)
+}
+
+func reportTime(value sql.NullTime) string {
+	if !value.Valid {
+		return ""
+	}
+	location, err := time.LoadLocation("America/Sao_Paulo")
+	if err != nil {
+		location = time.FixedZone("BRT", -3*60*60)
+	}
+	return value.Time.In(location).Format("02/01/2006 15:04")
 }
 
 func scanCustomerCompany(rows *sql.Rows) (fiber.Map, error) {

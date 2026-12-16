@@ -1492,6 +1492,7 @@ func (s *EvolutionService) getOrCreateConversation(companyID, contactID string, 
 		return ""
 	}
 
+	ApplyConversationSLA(s.db, companyID, conversationID)
 	log.Printf("[CONVERSATION] Created new conversation %s for contact %s", conversationID, contactID)
 	return conversationID
 }

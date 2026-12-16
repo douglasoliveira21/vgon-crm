@@ -355,7 +355,7 @@ export default function Sidebar() {
 
 			  {sectionKey === 'teams' && sectionOpen && (
                 <div className={clsx('mt-1 space-y-1 pl-9 pr-2 transition-opacity duration-200', showTextClass, 'max-md:pointer-events-auto max-md:w-auto max-md:overflow-visible max-md:opacity-100')}>
-				  {user?.role_slug !== 'agent' && user?.role_slug !== 'supervisor' && <SubMenuLink href="/teams" label="Configurar times" icon={<SlidersHorizontal size={13} />} />}
+				  {user?.role_slug !== 'agent' && user?.role_slug !== 'supervisor' && user?.role_slug !== 'sales' && <SubMenuLink href="/teams" label="Configurar times" icon={<SlidersHorizontal size={13} />} />}
 				  {user?.role_slug === 'supervisor' && <SubMenuLink href="/teams" label="Meus times" icon={<SlidersHorizontal size={13} />} />}
                   {teams.map((team) => (
                     <SubMenuLink

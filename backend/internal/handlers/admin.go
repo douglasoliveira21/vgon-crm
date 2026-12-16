@@ -700,12 +700,15 @@ func AdminCreateTenantUser(svc *services.Container) fiber.Handler {
 		}
 
 		if req.Name == "" || req.Email == "" || req.Password == "" {
-			return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "Name, email and password are required"})
+			return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "Informe nome, e-mail e senha"})
+		}
+		if len(req.Password) < 8 {
+			return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "A senha precisa ter pelo menos 8 caracteres"})
 		}
 
 		// Check max users limit
 		var currentUsers, maxUsers int
-		svc.DB.QueryRow("SELECT COUNT(*) FROM users WHERE company_id = $1", tenantID).Scan(&currentUsers)
+		svc.DB.QueryRow("SELECT COUNT(*) FROM users WHERE company_id = $1 AND COALESCE(is_active, true)", tenantID).Scan(&currentUsers)
 		svc.DB.QueryRow("SELECT max_users FROM companies WHERE id = $1", tenantID).Scan(&maxUsers)
 		if currentUsers >= maxUsers {
 			return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": fmt.Sprintf("Limite de usuários atingido (%d/%d). Aumente o plano.", currentUsers, maxUsers)})
@@ -771,8 +774,8 @@ func AdminResetUserPassword(svc *services.Container) fiber.Handler {
 			return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "Invalid request"})
 		}
 
-		if req.NewPassword == "" || len(req.NewPassword) < 6 {
-			return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "Password must be at least 6 characters"})
+		if len(req.NewPassword) < 8 {
+			return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "A senha precisa ter pelo menos 8 caracteres"})
 		}
 
 		hashedPassword, err := bcrypt.GenerateFromPassword([]byte(req.NewPassword), bcrypt.DefaultCost)
@@ -836,6 +839,21 @@ func AdminUpdateUser(svc *services.Container) fiber.Handler {
 			(req.Role == nil && req.IsSuperAdmin != nil && *req.IsSuperAdmin != currentSuperAdmin) ||
 			(req.IsActive != nil && !*req.IsActive && currentActive)
 
+		// Deactivated users do not count for the limit, so it is checked again
+		// when one of them comes back.
+		if req.IsActive != nil && *req.IsActive && !currentActive {
+			var activeUsers, maxUsers int
+			if err := svc.DB.QueryRow(`
+				SELECT c.max_users, (SELECT COUNT(*) FROM users other WHERE other.company_id = c.id AND COALESCE(other.is_active, true))
+				FROM users u JOIN companies c ON c.id = u.company_id WHERE u.id = $1
+			`, userID).Scan(&maxUsers, &activeUsers); err != nil {
+				return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "Não foi possível verificar o limite de usuários"})
+			}
+			if activeUsers >= maxUsers {
+				return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": fmt.Sprintf("Limite de usuários atingido (%d/%d). Aumente o plano.", activeUsers, maxUsers)})
+			}
+		}
+
 		updates := []string{}
 		args := []interface{}{}
 		argIdx := 1
@@ -890,6 +908,11 @@ func AdminUpdateUser(svc *services.Container) fiber.Handler {
 		_, err := svc.DB.Exec(query, args...)
 		if err != nil {
 			return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "Failed to update user"})
+		}
+		if req.IsActive != nil && !*req.IsActive {
+			if err := svc.Message.ReleaseUserConversations(userID); err != nil {
+				log.Printf("[ADMIN] failed to release conversations of user %s: %v", userID, err)
+			}
 		}
 		if accessChanged {
 			if err := revokeUserSessions(svc.DB, userID); err != nil {

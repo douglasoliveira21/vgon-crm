@@ -54,10 +54,10 @@ func TestTransferConversationToAgentPreservesAssignedTeam(t *testing.T) {
 	service := &MessageService{db: db, wsHub: websocket.NewHub()}
 	userID := "user-a"
 	mock.ExpectBegin()
-	mock.ExpectQuery(regexp.QuoteMeta("SELECT EXISTS (SELECT 1 FROM users WHERE id = $1 AND company_id = $2)")).
+	mock.ExpectQuery(regexp.QuoteMeta("SELECT EXISTS (SELECT 1 FROM users WHERE id = $1 AND company_id = $2 AND COALESCE(is_active, true))")).
 		WithArgs(userID, "tenant-a").
 		WillReturnRows(sqlmock.NewRows([]string{"exists"}).AddRow(true))
-	mock.ExpectExec(regexp.QuoteMeta("UPDATE conversations SET assigned_to = $1, status = 'in_progress', updated_at = NOW()")).
+	mock.ExpectExec(regexp.QuoteMeta("UPDATE conversations SET assigned_to = $1, status = 'in_progress', resolved_at = NULL, updated_at = NOW()")).
 		WithArgs(userID, "conversation-a", "tenant-a").
 		WillReturnResult(sqlmock.NewResult(0, 1))
 	expectAutomationPause(mock, "conversation-a")

@@ -88,9 +88,13 @@ export default function ProfilePage() {
   }
 
   const revokeSession = async (id: string) => {
-    await api.delete(`/me/sessions/${id}`)
-    await loadSessions()
-    toast.success('Sessão revogada')
+    try {
+      await api.delete(`/me/sessions/${id}`)
+      toast.success('Sessão revogada')
+      await loadSessions()
+    } catch (error: any) {
+      toast.error(error.response?.data?.error || 'Não foi possível encerrar a sessão')
+    }
   }
 
   const saveProfile = async () => {

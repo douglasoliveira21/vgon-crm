@@ -20,6 +20,7 @@ interface Team {
 interface UserItem {
   id: string
   name: string
+  is_active?: boolean
   email: string
   role_name?: string
   is_online: boolean
@@ -37,7 +38,7 @@ interface TeamMember {
 
 export default function TeamsPage() {
 	const { user } = useAuthStore()
-	const canManage = !!user && user.role_slug !== 'agent'
+	const canManage = !!user && user.role_slug !== 'agent' && user.role_slug !== 'sales'
 	const isSupervisor = user?.role_slug === 'supervisor'
 	const canConfigureTeams = canManage && !isSupervisor
 	const canAddMembers = canManage
@@ -380,10 +381,10 @@ function MembersModal({
     setBusy(false)
   }
 
-  // Deactivated people are not in the users list but may still be members.
+  // Deactivated people may still be members, but nobody can add them.
   const people: Array<{ id: string; name: string; user?: UserItem }> = [
     ...members.map((member) => ({ id: member.user_id, name: member.name, user: users.find((item) => item.id === member.user_id) })),
-    ...users.filter((item) => !members.some((member) => member.user_id === item.id)).map((item) => ({ id: item.id, name: item.name, user: item })),
+    ...users.filter((item) => item.is_active !== false && !members.some((member) => member.user_id === item.id)).map((item) => ({ id: item.id, name: item.name, user: item })),
   ]
 
   return (
@@ -414,10 +415,10 @@ function MembersModal({
                 </div>
                 <div>
                   <p className="text-sm font-medium text-gray-900">{name}</p>
-                  <p className="text-xs text-gray-400">{user ? user.role_name || user.email : 'Usuário inativo'}</p>
+                  <p className="text-xs text-gray-400">{user && user.is_active !== false ? user.role_name || user.email : 'Usuário inativo'}</p>
                   {member && <p className="text-xs font-medium text-green-700">{member.is_supervisor ? '⭐ Supervisor do time' : '✓ Membro do time'}</p>}
                 </div>
-                {user && <span title={presenceMeta[presenceOf(user)].label} className={`h-2 w-2 rounded-full ${presenceMeta[presenceOf(user)].dot}`} />}
+                {user && user.is_active !== false && <span title={presenceMeta[presenceOf(user)].label} className={`h-2 w-2 rounded-full ${presenceMeta[presenceOf(user)].dot}`} />}
               </div>
               <div className="flex flex-wrap justify-end gap-1">
 				{(!member || (member.is_supervisor && canSetSupervisor)) && <button

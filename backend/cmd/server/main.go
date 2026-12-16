@@ -60,7 +60,7 @@ func main() {
 	// Initialize WebSocket hub
 	wsHub := websocket.NewHub()
 	wsHub.SetAuthorizer(func(client *websocket.Client, message *websocket.WSMessage) bool {
-		if client.RoleSlug != "agent" && client.RoleSlug != "supervisor" {
+		if !middleware.RestrictedConversations(client.RoleSlug) {
 			return true
 		}
 		var payload map[string]interface{}
