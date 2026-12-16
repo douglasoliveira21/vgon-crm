@@ -224,21 +224,24 @@ func (s *AuthService) RefreshToken(refreshTokenStr string) (*AuthResponse, error
 	// was rotated away. Two browser tabs refresh at the same instant and the
 	// second one is still holding the token that was valid when it sent the
 	// request; rejecting it logged the user out of that tab.
-	var sessionID string
+	// The role comes from the database, not from the old token: renewing with
+	// the token's own copy kept a demoted user's access alive indefinitely.
+	var sessionID, roleSlug string
 	err = s.db.QueryRow(`
-		SELECT rt.session_id
+		SELECT rt.session_id, COALESCE(r.slug, '')
 		FROM refresh_tokens rt
 		JOIN users u ON u.id = rt.user_id AND u.is_active = true
+		LEFT JOIN roles r ON r.id = u.role_id
 		JOIN companies co ON co.id = u.company_id AND co.is_active = true
 		WHERE rt.user_id = $2 AND rt.expires_at > NOW() AND rt.revoked_at IS NULL
 		  AND (rt.token = $1 OR (rt.previous_token = $1 AND rt.previous_token_expires_at > NOW()))
-	`, hashedRefresh, claims.UserID).Scan(&sessionID)
+	`, hashedRefresh, claims.UserID).Scan(&sessionID, &roleSlug)
 	if err != nil {
 		return nil, fmt.Errorf("refresh token not found or expired")
 	}
 
 	accessToken, newRefreshToken, err := middleware.GenerateTokensForSession(
-		claims.UserID, claims.CompanyID, claims.RoleSlug, claims.Email, sessionID, s.cfg,
+		claims.UserID, claims.CompanyID, roleSlug, claims.Email, sessionID, s.cfg,
 	)
 	if err != nil {
 		return nil, fmt.Errorf("failed to generate tokens: %w", err)

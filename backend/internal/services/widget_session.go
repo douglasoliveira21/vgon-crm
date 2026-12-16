@@ -53,13 +53,22 @@ func (s *AuthService) ValidateWidgetSocket(conversationID, visitorID, token stri
 	return err == nil
 }
 
-func (s *AuthService) HasWidgetSession(widgetID, conversationID, visitorID string) bool {
-	var exists bool
-	_ = s.db.QueryRow(`SELECT EXISTS (
-		SELECT 1 FROM widget_sessions
-		WHERE widget_id = $1 AND conversation_id = $2 AND visitor_id = $3
-	)`, widgetID, conversationID, visitorID).Scan(&exists)
-	return exists
+// OpenWidgetConversation returns the conversation still in progress that this
+// session token belongs to, or "" when the visitor has none.
+func (s *AuthService) OpenWidgetConversation(widgetID, visitorID, token, companyID string) string {
+	if widgetID == "" || visitorID == "" || token == "" {
+		return ""
+	}
+	var conversationID string
+	_ = s.db.QueryRow(`
+		SELECT c.id FROM widget_sessions ws
+		JOIN conversations c ON c.id = ws.conversation_id
+		WHERE ws.widget_id = $1 AND ws.visitor_id = $2 AND ws.token_hash = $3
+		  AND ws.revoked_at IS NULL AND ws.expires_at > NOW()
+		  AND c.company_id = $4 AND c.status IN ('open', 'in_progress', 'pending')
+		LIMIT 1
+	`, widgetID, visitorID, tokenHash(token), companyID).Scan(&conversationID)
+	return conversationID
 }
 
 // HasActiveWidgetSession detects an existing valid session before the public

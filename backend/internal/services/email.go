@@ -3,34 +3,42 @@ package services
 import (
 	"bufio"
 	"bytes"
+	"crypto/sha256"
 	"crypto/tls"
 	"database/sql"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
 	"mime"
 	"net"
 	"net/http"
-	"net/mail"
 	"net/smtp"
 	"net/url"
 	"regexp"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/evocrm/backend/internal/config"
 	ws "github.com/evocrm/backend/internal/websocket"
 	"github.com/google/uuid"
+	"github.com/lib/pq"
 )
 
 type EmailService struct {
 	db    *sql.DB
 	wsHub *ws.Hub
 	cfg   *config.Config
+
+	// imported remembers provider ids already stored, per channel, so each
+	// sync doesn't download the same Gmail messages again.
+	imported sync.Map
 }
 
 // emailHTTPClient bounds Gmail/Outlook API and OAuth calls so a slow provider
@@ -77,6 +85,8 @@ type fetchedEmail struct {
 	Subject   string
 	Date      time.Time
 	Body      string
+	// SourceID is the provider's own id, known before downloading the message.
+	SourceID string
 }
 
 func NewEmailService(db *sql.DB, wsHub *ws.Hub, cfg *config.Config) *EmailService {
@@ -138,7 +148,7 @@ func (s *EmailService) SyncChannel(companyID, channelID string) (int, error) {
 	var lastUID uint32
 	var fetchErr error
 	if settings.Provider == "gmail" || settings.Provider == "outlook" {
-		emails, fetchErr = s.fetchOAuthEmails(&settings)
+		emails, fetchErr = s.fetchOAuthEmails(channelID, &settings)
 		lastUID = settings.LastUID
 	} else {
 		emails, lastUID, fetchErr = fetchInboxEmails(settings)
@@ -155,7 +165,17 @@ func (s *EmailService) SyncChannel(companyID, channelID string) (int, error) {
 		ok, err := s.saveEmail(companyID, channelID, item)
 		if err != nil {
 			log.Printf("[EMAIL] failed to save uid %d from channel %s: %v", item.UID, channelID, err)
+			// Try it again on the next sync instead of moving past it, unless
+			// the content itself is what the database refuses.
+			var dbErr *pq.Error
+			permanent := errors.As(err, &dbErr) && dbErr.Code.Class() == "22"
+			if !permanent && item.UID > 0 && item.UID-1 < lastUID {
+				lastUID = item.UID - 1
+			}
 			continue
+		}
+		if item.SourceID != "" {
+			s.imported.Store(channelID+"|"+item.SourceID, struct{}{})
 		}
 		if ok {
 			imported++
@@ -447,7 +467,7 @@ func buildRawEmail(from, to, subject, body string) string {
 	return fmt.Sprintf("From: %s\r\nTo: %s\r\nSubject: %s\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: 8bit\r\n\r\n%s", from, to, encodedSubject, body)
 }
 
-func (s *EmailService) fetchOAuthEmails(settings *EmailChannelSettings) ([]fetchedEmail, error) {
+func (s *EmailService) fetchOAuthEmails(channelID string, settings *EmailChannelSettings) ([]fetchedEmail, error) {
 	if settings.AccessToken == "" {
 		return nil, fmt.Errorf("conta OAuth sem token de acesso")
 	}
@@ -457,7 +477,10 @@ func (s *EmailService) fetchOAuthEmails(settings *EmailChannelSettings) ([]fetch
 		}
 	}
 	if settings.Provider == "gmail" {
-		return fetchGmailAPIEmails(settings)
+		return fetchGmailAPIEmails(settings, func(id string) bool {
+			_, known := s.imported.Load(channelID + "|gmail:" + id)
+			return known
+		})
 	}
 	if settings.Provider == "outlook" {
 		return fetchOutlookAPIEmails(settings)
@@ -518,7 +541,7 @@ func (s *EmailService) refreshOAuthToken(settings *EmailChannelSettings) error {
 	return nil
 }
 
-func fetchGmailAPIEmails(settings *EmailChannelSettings) ([]fetchedEmail, error) {
+func fetchGmailAPIEmails(settings *EmailChannelSettings, known func(id string) bool) ([]fetchedEmail, error) {
 	maxResults := settings.MaxImport
 	if maxResults <= 0 || maxResults > 100 {
 		maxResults = 50
@@ -547,6 +570,9 @@ func fetchGmailAPIEmails(settings *EmailChannelSettings) ([]fetchedEmail, error)
 
 	var result []fetchedEmail
 	for _, item := range list.Messages {
+		if known(item.ID) {
+			continue
+		}
 		msg, err := fetchGmailMessage(settings.AccessToken, item.ID)
 		if err == nil && msg.FromEmail != "" {
 			result = append(result, msg)
@@ -556,7 +582,9 @@ func fetchGmailAPIEmails(settings *EmailChannelSettings) ([]fetchedEmail, error)
 }
 
 func fetchGmailMessage(accessToken, id string) (fetchedEmail, error) {
-	req, _ := http.NewRequest("GET", "https://gmail.googleapis.com/gmail/v1/users/me/messages/"+url.PathEscape(id)+"?format=full", nil)
+	// "raw" is the complete original message. The snippet used before is only
+	// a ~200 character preview, so longer e-mails arrived cut off.
+	req, _ := http.NewRequest("GET", "https://gmail.googleapis.com/gmail/v1/users/me/messages/"+url.PathEscape(id)+"?format=raw", nil)
 	req.Header.Set("Authorization", "Bearer "+accessToken)
 	resp, err := emailHTTPClient.Do(req)
 	if err != nil {
@@ -568,40 +596,30 @@ func fetchGmailMessage(accessToken, id string) (fetchedEmail, error) {
 	}
 	var raw struct {
 		ID           string `json:"id"`
-		Snippet      string `json:"snippet"`
 		InternalDate string `json:"internalDate"`
-		Payload      struct {
-			Headers []struct {
-				Name  string `json:"name"`
-				Value string `json:"value"`
-			} `json:"headers"`
-		} `json:"payload"`
+		Raw          string `json:"raw"`
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&raw); err != nil {
 		return fetchedEmail{}, err
 	}
-	msg := fetchedEmail{MessageID: "gmail:" + raw.ID, Body: raw.Snippet}
-	for _, h := range raw.Payload.Headers {
-		switch strings.ToLower(h.Name) {
-		case "subject":
-			msg.Subject = decodeHeader(h.Value)
-		case "from":
-			if addr, err := mail.ParseAddress(h.Value); err == nil {
-				msg.FromName = decodeHeader(addr.Name)
-				msg.FromEmail = strings.ToLower(addr.Address)
-			}
-		case "date":
-			if parsed, err := mail.ParseDate(h.Value); err == nil {
-				msg.Date = parsed
-			}
-		case "message-id":
-			if h.Value != "" {
-				msg.MessageID = strings.Trim(h.Value, "<>")
-			}
-		}
+	return parseGmailMessage(raw.ID, raw.InternalDate, raw.Raw)
+}
+
+func parseGmailMessage(id, internalDate, encoded string) (fetchedEmail, error) {
+	source, err := base64.RawURLEncoding.DecodeString(strings.TrimRight(encoded, "="))
+	if err != nil {
+		return fetchedEmail{}, fmt.Errorf("mensagem Gmail inválida: %w", err)
 	}
-	if msg.Date.IsZero() && raw.InternalDate != "" {
-		if ms, err := strconv.ParseInt(raw.InternalDate, 10, 64); err == nil {
+	msg, err := parseRawEmail(0, source)
+	if err != nil {
+		return fetchedEmail{}, err
+	}
+	msg.SourceID = "gmail:" + id
+	if msg.MessageID == "" {
+		msg.MessageID = msg.SourceID
+	}
+	if msg.Date.IsZero() && internalDate != "" {
+		if ms, err := strconv.ParseInt(internalDate, 10, 64); err == nil {
 			msg.Date = time.UnixMilli(ms)
 		}
 	}
@@ -613,7 +631,9 @@ func fetchOutlookAPIEmails(settings *EmailChannelSettings) ([]fetchedEmail, erro
 	if top <= 0 || top > 100 {
 		top = 50
 	}
-	endpoint := fmt.Sprintf("https://graph.microsoft.com/v1.0/me/messages?$top=%d&$select=id,subject,from,receivedDateTime,bodyPreview", top)
+	// Only the inbox: /me/messages spans every folder, so replies sent from
+	// here came back in as if the customer had written them.
+	endpoint := fmt.Sprintf("https://graph.microsoft.com/v1.0/me/mailFolders/inbox/messages?$top=%d&$orderby=receivedDateTime%%20desc&$select=id,subject,from,receivedDateTime,body", top)
 	req, _ := http.NewRequest("GET", endpoint, nil)
 	req.Header.Set("Authorization", "Bearer "+settings.AccessToken)
 	resp, err := emailHTTPClient.Do(req)
@@ -631,7 +651,10 @@ func fetchOutlookAPIEmails(settings *EmailChannelSettings) ([]fetchedEmail, erro
 			ID               string `json:"id"`
 			Subject          string `json:"subject"`
 			ReceivedDateTime string `json:"receivedDateTime"`
-			BodyPreview      string `json:"bodyPreview"`
+			Body             struct {
+				ContentType string `json:"contentType"`
+				Content     string `json:"content"`
+			} `json:"body"`
 			From             struct {
 				EmailAddress struct {
 					Name    string `json:"name"`
@@ -646,13 +669,17 @@ func fetchOutlookAPIEmails(settings *EmailChannelSettings) ([]fetchedEmail, erro
 	var result []fetchedEmail
 	for _, item := range raw.Value {
 		date, _ := time.Parse(time.RFC3339, item.ReceivedDateTime)
+		body := item.Body.Content
+		if strings.EqualFold(item.Body.ContentType, "html") {
+			body = htmlToText(body)
+		}
 		result = append(result, fetchedEmail{
 			MessageID: "outlook:" + item.ID,
 			FromName:  item.From.EmailAddress.Name,
 			FromEmail: strings.ToLower(item.From.EmailAddress.Address),
 			Subject:   item.Subject,
 			Date:      date,
-			Body:      item.BodyPreview,
+			Body:      cleanEmailBody(cleanDatabaseText(body)),
 		})
 	}
 	return result, nil
@@ -663,6 +690,13 @@ func (s *EmailService) saveEmail(companyID, channelID string, item fetchedEmail)
 	if externalID == "" {
 		externalID = fmt.Sprintf("imap:%s:%d", channelID, item.UID)
 	}
+	// Column limits; overflowing one rejected the whole e-mail.
+	if len(externalID) > 255 {
+		sum := sha256.Sum256([]byte(externalID))
+		externalID = "email-id:" + hex.EncodeToString(sum[:])
+	}
+	item.Subject = truncateRunes(item.Subject, 500)
+	item.FromName = truncateRunes(item.FromName, 250)
 
 	var exists bool
 	if err := s.db.QueryRow("SELECT EXISTS(SELECT 1 FROM messages WHERE company_id = $1 AND external_id = $2)", companyID, externalID).Scan(&exists); err == nil && exists {
@@ -694,6 +728,9 @@ func (s *EmailService) saveEmail(companyID, channelID string, item fetchedEmail)
 	if createdAt.IsZero() {
 		createdAt = time.Now()
 	}
+	// The columns have no time zone: without this the sender's local hour was
+	// stored as if it were UTC.
+	createdAt = createdAt.UTC()
 
 	_, err = s.db.Exec(`
 		INSERT INTO messages (id, conversation_id, company_id, sender_type, sender_id, content, message_type, external_id, status, metadata, created_at)
@@ -703,11 +740,29 @@ func (s *EmailService) saveEmail(companyID, channelID string, item fetchedEmail)
 		return false, err
 	}
 
-	preview := content
-	if len(preview) > 160 {
-		preview = preview[:160]
-	}
+	preview := truncatePreview(content, 160)
+	reopened := false
 	if isResolved {
+		// A reply to a resolved conversation is new work. Older messages (a
+		// first import of the mailbox) only complete the history; the margin
+		// covers one that arrived while the conversation was being closed.
+		result, reopenErr := s.db.Exec(`
+			UPDATE conversations
+			SET status = 'open', resolved_at = NULL,
+			    last_message_at = $1, last_message_preview = $2,
+			    unread_count = COALESCE(unread_count, 0) + 1, updated_at = NOW()
+			WHERE id = $3 AND company_id = $4
+			  AND (resolved_at IS NULL OR resolved_at < $1::timestamp + INTERVAL '15 minutes')
+		`, createdAt, preview, conversationID, companyID)
+		if reopenErr != nil {
+			return false, reopenErr
+		}
+		affected, _ := result.RowsAffected()
+		reopened = affected > 0
+	}
+	if reopened {
+		publishConversationState(s.db, s.wsHub, companyID, conversationID)
+	} else if isResolved {
 		_, err = s.db.Exec(`
 			UPDATE conversations
 			SET last_message_at = GREATEST(COALESCE(last_message_at, $1), $1),
@@ -719,7 +774,7 @@ func (s *EmailService) saveEmail(companyID, channelID string, item fetchedEmail)
 	} else {
 		_, err = s.db.Exec(`
 			UPDATE conversations
-			SET last_message_at = $1, last_message_preview = $2, unread_count = unread_count + 1, subject = COALESCE(NULLIF(subject, ''), $3), updated_at = NOW()
+			SET last_message_at = $1, last_message_preview = $2, unread_count = COALESCE(unread_count, 0) + 1, subject = COALESCE(NULLIF(subject, ''), $3), updated_at = NOW()
 			WHERE id = $4 AND company_id = $5
 		`, createdAt, preview, item.Subject, conversationID, companyID)
 	}
@@ -727,7 +782,7 @@ func (s *EmailService) saveEmail(companyID, channelID string, item fetchedEmail)
 		return false, err
 	}
 
-	if isResolved {
+	if isResolved && !reopened {
 		return true, nil
 	}
 
@@ -1060,75 +1115,6 @@ func parseSearchUIDs(lines []string) []uint32 {
 		}
 	}
 	return uids
-}
-
-func parseRawEmail(uid uint32, raw []byte) (fetchedEmail, error) {
-	msg, err := mail.ReadMessage(bytes.NewReader(raw))
-	if err != nil {
-		return fetchedEmail{}, err
-	}
-
-	var item fetchedEmail
-	item.UID = uid
-	item.Subject = decodeHeader(msg.Header.Get("Subject"))
-	item.MessageID = strings.Trim(msg.Header.Get("Message-Id"), "<>")
-	if item.MessageID == "" {
-		item.MessageID = strings.Trim(msg.Header.Get("Message-ID"), "<>")
-	}
-	if date, err := msg.Header.Date(); err == nil {
-		item.Date = date
-	}
-	if from, err := mail.ParseAddress(msg.Header.Get("From")); err == nil {
-		item.FromName = decodeHeader(from.Name)
-		item.FromEmail = strings.ToLower(from.Address)
-	}
-
-	body, _ := io.ReadAll(io.LimitReader(msg.Body, 1024*1024))
-	item.Body = cleanEmailBody(string(body))
-	return item, nil
-}
-
-func decodeHeader(value string) string {
-	decoded, err := (&mime.WordDecoder{}).DecodeHeader(value)
-	if err != nil {
-		return value
-	}
-	return decoded
-}
-
-func cleanEmailBody(body string) string {
-	body = strings.ReplaceAll(body, "\r\n", "\n")
-	if strings.Contains(strings.ToLower(body), "content-type: text/html") {
-		body = stripHTML(body)
-	}
-	body = stripHTML(body)
-	lines := strings.Split(body, "\n")
-	var cleaned []string
-	for _, line := range lines {
-		trimmed := strings.TrimSpace(line)
-		if strings.HasPrefix(trimmed, ">") {
-			continue
-		}
-		if strings.HasPrefix(strings.ToLower(trimmed), "em ") && strings.Contains(strings.ToLower(trimmed), "escreveu") {
-			break
-		}
-		cleaned = append(cleaned, line)
-		if len(strings.Join(cleaned, "\n")) > 20000 {
-			break
-		}
-	}
-	return strings.TrimSpace(strings.Join(cleaned, "\n"))
-}
-
-func stripHTML(value string) string {
-	re := regexp.MustCompile(`(?s)<[^>]*>`)
-	value = re.ReplaceAllString(value, " ")
-	value = strings.ReplaceAll(value, "&nbsp;", " ")
-	value = strings.ReplaceAll(value, "&amp;", "&")
-	value = strings.ReplaceAll(value, "&lt;", "<")
-	value = strings.ReplaceAll(value, "&gt;", ">")
-	space := regexp.MustCompile(`[ \t]+`)
-	return strings.TrimSpace(space.ReplaceAllString(value, " "))
 }
 
 func imapQuote(value string) string {

@@ -2,11 +2,13 @@ package services
 
 import (
 	"database/sql"
+	"errors"
 	"fmt"
 	"strings"
 
 	"github.com/evocrm/backend/internal/models"
 	"github.com/google/uuid"
+	"github.com/lib/pq"
 )
 
 type ContactService struct {
@@ -224,16 +226,21 @@ func (s *ContactService) CreateContact(companyID string, req *CreateContactReque
 	return s.GetContactByID(id, companyID)
 }
 
+// ErrContactPhoneInUse is returned when the phone belongs to another contact.
+var ErrContactPhoneInUse = errors.New("Já existe outro contato com este telefone")
+
 // UpdateContact updates an existing contact
 func (s *ContactService) UpdateContact(contactID, companyID string, req *UpdateContactRequest) (*models.Contact, error) {
 	if req.Phone != nil {
-		normalized := NormalizeEvolutionPhone(*req.Phone)
+		normalized := strings.TrimSpace(NormalizeEvolutionPhone(*req.Phone))
 		req.Phone = &normalized
 	}
 	_, err := s.db.Exec(`
 		UPDATE contacts SET
 			name = COALESCE($3, name),
-			phone = COALESCE($4, phone),
+			-- '' clears the phone; stored as NULL because the unique index treats
+			-- '' as a number and allowed a single contact without phone.
+			phone = CASE WHEN $4::text IS NULL THEN phone ELSE NULLIF($4::text, '') END,
 			email = COALESCE($5, email),
 			customer_company_id = COALESCE(NULLIF($6, '')::uuid, customer_company_id),
 			company_name = COALESCE($7, company_name),
@@ -268,6 +275,10 @@ func (s *ContactService) UpdateContact(contactID, companyID string, req *UpdateC
 		req.Position, req.City, req.State, req.Origin, req.Notes, req.AssignedTo, req.IsOptedOut, req.OptOutReason, req.OptOutSource,
 		stringPtrValue(req.ConsentStatus), req.ConsentSource, req.ConsentText)
 	if err != nil {
+		var dbErr *pq.Error
+		if errors.As(err, &dbErr) && dbErr.Code == "23505" {
+			return nil, ErrContactPhoneInUse
+		}
 		return nil, fmt.Errorf("failed to update contact: %w", err)
 	}
 

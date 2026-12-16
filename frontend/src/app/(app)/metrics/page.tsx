@@ -116,21 +116,18 @@ export default function MetricsPage() {
           value={metrics.total_conversations || 0}
           icon={<MessageSquare size={20} />}
           color="blue"
-          change="+16%"
         />
         <MetricCard
           label="Mensagens"
           value={metrics.total_messages || 0}
           icon={<TrendingUp size={20} />}
           color="green"
-          change="+22%"
         />
         <MetricCard
           label="Vendas"
           value={`R$ ${(metrics.deals_won_value || 0).toLocaleString('pt-BR')}`}
           icon={<DollarSign size={20} />}
           color="purple"
-          change="+23%"
         />
       </div>
 
@@ -322,13 +319,11 @@ function MetricCard({
   value,
   icon,
   color,
-  change,
 }: {
   label: string
   value: number | string
   icon: React.ReactNode
   color: string
-  change?: string
 }) {
   const colors: Record<string, string> = {
     blue: 'bg-blue-50 text-blue-600 dark:bg-blue-500/15 dark:text-blue-400',
@@ -343,11 +338,6 @@ function MetricCard({
         <div className={`w-10 h-10 rounded-lg flex items-center justify-center ${colors[color]}`}>
           {icon}
         </div>
-        {change && (
-          <span className="text-xs font-medium text-green-600 dark:text-green-400 bg-green-50 dark:bg-green-500/15 px-2 py-0.5 rounded-full">
-            {change}
-          </span>
-        )}
       </div>
       <p className="text-2xl font-bold text-gray-900 dark:text-white">{value}</p>
       <p className="text-sm text-gray-500 dark:text-gray-400 mt-0.5">{label}</p>

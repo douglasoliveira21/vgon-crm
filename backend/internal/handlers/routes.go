@@ -85,6 +85,10 @@ func SetupRoutes(app *fiber.App, svc *services.Container, wsHub *websocket.Hub) 
 	protected.Post("/auth/logout", AuthLogout(svc))
 	protected.Post("/auth/impersonation/end", EndImpersonation(svc))
 
+	// Company registration data
+	protected.Get("/settings/company", middleware.RBACMiddleware("company.manage"), GetCompanySettings(svc))
+	protected.Put("/settings/company", middleware.RBACMiddleware("company.manage"), UpdateCompanySettings(svc))
+
 	// WhatsApp Instances
 	whatsapp := protected.Group("/whatsapp", middleware.RBACMiddleware("channels.manage"))
 	whatsapp.Get("/instances", GetWhatsAppInstances(svc))
@@ -159,8 +163,11 @@ func SetupRoutes(app *fiber.App, svc *services.Container, wsHub *websocket.Hub) 
 	teams.Delete("/:id/members/:userId", middleware.DenyRoles("agent", "supervisor"), RemoveTeamMember(svc))
 
 	// Channels
+	// Whoever starts conversations or sends campaigns has to pick a channel,
+	// so the list is open to them too (without the channel's settings).
+	// Registered before the group, whose middleware only admits managers.
+	protected.Get("/channels", middleware.RequireAnyPermission("channels.manage", "conversations.create", "campaigns.view"), GetChannels(svc))
 	channels := protected.Group("/channels", middleware.RBACMiddleware("channels.manage"))
-	channels.Get("/", GetChannels(svc))
 	channels.Get("/email/oauth/:provider/start", middleware.DenyRoles("agent", "supervisor"), StartEmailOAuth(svc))
 	channels.Post("/email", middleware.DenyRoles("agent", "supervisor"), CreateEmailChannel(svc))
 	channels.Put("/email/:id", middleware.DenyRoles("agent", "supervisor"), UpdateEmailChannel(svc))

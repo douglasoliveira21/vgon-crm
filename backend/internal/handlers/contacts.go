@@ -3,6 +3,7 @@ package handlers
 import (
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"time"
@@ -134,6 +135,12 @@ func MergeContacts(svc *services.Container) fiber.Handler {
 			if _, err := tx.Exec(statement.query, statement.args...); err != nil {
 				return c.Status(500).JSON(fiber.Map{"error": "Erro ao transferir o histórico do contato"})
 			}
+		}
+		// The duplicate may itself have absorbed others; that record follows
+		// the surviving contact, otherwise it blocks the deletion below.
+		if _, err := tx.Exec(`UPDATE contact_merge_history SET primary_contact_id = $1 WHERE primary_contact_id = $2 AND company_id = $3`,
+			primaryID, body.DuplicateID, companyID); err != nil {
+			return c.Status(500).JSON(fiber.Map{"error": "Erro ao transferir o histórico do contato"})
 		}
 		snapshot := json.RawMessage(snapshotRaw)
 		_, err = tx.Exec(`
@@ -303,6 +310,9 @@ func UpdateContact(svc *services.Container) fiber.Handler {
 		}
 
 		contact, err := svc.Contact.UpdateContact(contactID, companyID, &req)
+		if errors.Is(err, services.ErrContactPhoneInUse) {
+			return c.Status(fiber.StatusConflict).JSON(fiber.Map{"error": err.Error()})
+		}
 		if err != nil {
 			return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": err.Error()})
 		}

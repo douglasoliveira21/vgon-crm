@@ -12,6 +12,7 @@ export default function SettingsPage() {
   const { theme, setTheme, sidebarPinned, setSidebarPinned } = useAppearanceStore()
 	const { user } = useAuthStore()
 	const hasRestrictedSettings = user?.role_slug === 'agent' || user?.role_slug === 'supervisor'
+	const canManageCompany = user?.role_slug === 'admin' || user?.role_slug === 'super-admin'
 
   return (
     <div className="mx-auto max-w-4xl p-4 sm:p-6">
@@ -61,37 +62,7 @@ export default function SettingsPage() {
           </label>
 		</div>
 
-		{!hasRestrictedSettings && <div className="card p-6">
-          <div className="flex items-center gap-3 mb-4">
-            <Building size={20} className="text-gray-400" />
-            <h2 className="text-lg font-semibold text-gray-900 dark:text-white">Empresa</h2>
-          </div>
-
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-            <div>
-              <label className="block text-sm font-medium text-gray-700 mb-1">Nome da empresa</label>
-              <input type="text" className="input" placeholder="Minha Empresa LTDA" />
-            </div>
-            <div>
-              <label className="block text-sm font-medium text-gray-700 mb-1">CNPJ</label>
-              <input type="text" className="input" placeholder="00.000.000/0001-00" />
-            </div>
-          </div>
-		</div>}
-
-		<div className="card p-6">
-          <div className="flex items-center gap-3 mb-4">
-            <Bell size={20} className="text-gray-400" />
-            <h2 className="text-lg font-semibold text-gray-900 dark:text-white">Notificações</h2>
-          </div>
-
-          <div className="space-y-3">
-            <Toggle label="Nova conversa atribuída" defaultChecked />
-            <Toggle label="Nova mensagem recebida" defaultChecked />
-            <Toggle label="Menção com @nome" defaultChecked />
-            <Toggle label="Recados internos" defaultChecked />
-          </div>
-		</div>
+		{canManageCompany && <CompanySettings />}
 
         <NotificationSoundSettings />
         <NotificationAlertEvents />
@@ -102,30 +73,9 @@ export default function SettingsPage() {
             <h2 className="text-lg font-semibold text-gray-900 dark:text-white">WhatsApp / Canais</h2>
           </div>
 
-          <div className="space-y-3">
-            <label className="flex items-center justify-between gap-4">
-              <div>
-                <span className="text-sm text-gray-700">Receber mensagens de grupos</span>
-                <p className="text-xs text-gray-400">Se desativado, mensagens de grupos do WhatsApp serão ignoradas</p>
-              </div>
-              <input
-                type="checkbox"
-                defaultChecked={false}
-                onChange={async (e) => {
-                  try {
-                    await api.put('/settings', { receive_group_messages: e.target.checked })
-                    toast.success(e.target.checked ? 'Mensagens de grupos ativadas' : 'Mensagens de grupos desativadas')
-                  } catch {
-                    localStorage.setItem('receive_group_messages', String(e.target.checked))
-                    toast.success(e.target.checked ? 'Mensagens de grupos ativadas' : 'Mensagens de grupos desativadas')
-                  }
-                }}
-                className="rounded border-gray-300"
-              />
-            </label>
-            <Toggle label="Ignorar mensagens de status/stories" description="Não receber atualizações de status do WhatsApp" defaultChecked />
-            <Toggle label="Enviar confirmação de leitura" description="Marcar mensagens como lidas ao visualizar no CRM" defaultChecked />
-          </div>
+          <p className="text-sm text-gray-600 dark:text-gray-300">
+            O CRM atende conversas individuais. Mensagens de grupos e atualizações de status do WhatsApp são sempre ignoradas.
+          </p>
 		</div>}
 
         <TagsManager />
@@ -134,15 +84,57 @@ export default function SettingsPage() {
   )
 }
 
-function Toggle({ label, description, defaultChecked = false }: { label: string; description?: string; defaultChecked?: boolean }) {
+function CompanySettings() {
+  const [name, setName] = useState('')
+  const [document, setDocument] = useState('')
+  const [saving, setSaving] = useState(false)
+
+  const { data: company, isError } = useQuery({
+    queryKey: ['company-settings'],
+    queryFn: async () => (await api.get('/settings/company')).data as { name: string; document: string },
+  })
+
+  useEffect(() => {
+    if (!company) return
+    setName(company.name || '')
+    setDocument(company.document || '')
+  }, [company])
+
+  const save = async () => {
+    if (!name.trim()) { toast.error('Informe o nome da empresa'); return }
+    setSaving(true)
+    try {
+      await api.put('/settings/company', { name: name.trim(), document: document.trim() })
+      toast.success('Dados da empresa salvos')
+    } catch (error: any) {
+      toast.error(error.response?.data?.error || 'Erro ao salvar os dados da empresa')
+    } finally {
+      setSaving(false)
+    }
+  }
+
   return (
-    <label className="flex items-center justify-between gap-4">
-      <div>
-        <span className="text-sm text-gray-700">{label}</span>
-        {description && <p className="text-xs text-gray-400">{description}</p>}
+    <div className="card p-6">
+      <div className="flex items-center gap-3 mb-4">
+        <Building size={20} className="text-gray-400" />
+        <h2 className="text-lg font-semibold text-gray-900 dark:text-white">Empresa</h2>
       </div>
-      <input type="checkbox" defaultChecked={defaultChecked} className="rounded border-gray-300" />
-    </label>
+
+      {isError && <p className="mb-3 text-sm text-red-500">Não foi possível carregar os dados da empresa.</p>}
+      <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+        <div>
+          <label htmlFor="company-name" className="block text-sm font-medium text-gray-700 mb-1">Nome da empresa</label>
+          <input id="company-name" type="text" className="input" maxLength={255} placeholder="Minha Empresa LTDA" value={name} onChange={(e) => setName(e.target.value)} disabled={!company} />
+        </div>
+        <div>
+          <label htmlFor="company-document" className="block text-sm font-medium text-gray-700 mb-1">CNPJ</label>
+          <input id="company-document" type="text" className="input" maxLength={18} placeholder="00.000.000/0001-00" value={document} onChange={(e) => setDocument(e.target.value)} disabled={!company} />
+        </div>
+      </div>
+      <button onClick={save} disabled={saving || !company} className="btn-primary mt-4 text-sm">
+        {saving ? 'Salvando...' : 'Salvar'}
+      </button>
+    </div>
   )
 }
 

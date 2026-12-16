@@ -41,6 +41,11 @@ interface Campaign {
   created_at: string
 }
 
+// datetime-local works in the browser's own time zone, not in UTC.
+function toLocalInputValue(date: Date) {
+  return new Date(date.getTime() - date.getTimezoneOffset() * 60000).toISOString().slice(0, 16)
+}
+
 export default function CampaignsPage() {
   const { user } = useAuthStore()
   const [showForm, setShowForm] = useState(false)
@@ -92,8 +97,8 @@ export default function CampaignsPage() {
       await api.post(`/campaigns/${id}/pause`)
       toast.success('Campanha pausada')
       fetchCampaigns()
-    } catch {
-      toast.error('Erro ao pausar')
+    } catch (error: any) {
+      toast.error(error.response?.data?.error || 'Erro ao pausar')
     }
   }
 
@@ -291,9 +296,9 @@ function CreateCampaignModal({ campaign, onClose, onCreated }: { campaign: Campa
     initialItems.map((item, index) => ({ ...item, client_id: `${Date.now()}-${index}` }))
   )
   const [frequencyCapDays, setFrequencyCapDays] = useState(campaign?.frequency_cap_days || 0)
-  const [scheduledAt, setScheduledAt] = useState(
-    campaign?.scheduled_at ? new Date(campaign.scheduled_at).toISOString().slice(0, 16) : ''
-  )
+  const initialScheduledAt =
+    campaign?.scheduled_at ? toLocalInputValue(new Date(campaign.scheduled_at)) : ''
+  const [scheduledAt, setScheduledAt] = useState(initialScheduledAt)
   const [targetType, setTargetType] = useState('all') // all, tag, selected
   const [filterTag, setFilterTag] = useState('')
   const [contactSearch, setContactSearch] = useState('')
@@ -414,7 +419,8 @@ function CreateCampaignModal({ campaign, onClose, onCreated }: { campaign: Campa
         media_url: firstItem.media_url,
         content_items: validItems.map(({ client_id, ...item }) => item),
         frequency_cap_days: frequencyCapDays,
-        scheduled_at: !campaign && scheduledAt ? new Date(scheduledAt).toISOString() : undefined,
+        // An unchanged date is left out: it may already be in the past.
+        scheduled_at: scheduledAt === initialScheduledAt ? undefined : scheduledAt ? new Date(scheduledAt).toISOString() : '',
         timezone: Intl.DateTimeFormat().resolvedOptions().timeZone || 'America/Sao_Paulo',
         filter_tag: targetType === 'tag' ? filterTag : undefined,
         contact_ids: targetType === 'selected' ? selectedContacts.map((contact) => contact.id) : undefined,
@@ -461,9 +467,8 @@ function CreateCampaignModal({ campaign, onClose, onCreated }: { campaign: Campa
               <input
                 type="datetime-local"
                 value={scheduledAt}
-                min={new Date(Date.now() + 60000).toISOString().slice(0, 16)}
+                min={toLocalInputValue(new Date(Date.now() + 60000))}
                 onChange={(event) => setScheduledAt(event.target.value)}
-                disabled={isEditing}
                 className="input"
               />
               <p className="mt-1 text-xs text-gray-400">O envio só começa após aprovação.</p>

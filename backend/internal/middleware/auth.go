@@ -174,6 +174,20 @@ func RBACMiddleware(requiredPermissions ...string) fiber.Handler {
 	}
 }
 
+// RequireAnyPermission lets through roles holding at least one of the
+// permissions, for data shared by features with different audiences.
+func RequireAnyPermission(permissions ...string) fiber.Handler {
+	return func(c *fiber.Ctx) error {
+		roleSlug, _ := c.Locals("role_slug").(string)
+		for _, permission := range permissions {
+			if RoleHasPermission(roleSlug, permission) {
+				return c.Next()
+			}
+		}
+		return c.Status(fiber.StatusForbidden).JSON(fiber.Map{"error": "Você não tem permissão para acessar este recurso"})
+	}
+}
+
 // DenyRoles blocks authenticated users whose role is explicitly denied.
 func DenyRoles(deniedRoles ...string) fiber.Handler {
 	denied := make(map[string]struct{}, len(deniedRoles))

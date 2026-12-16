@@ -122,21 +122,17 @@ export default function TeamsPage() {
   }
 
   const distributionLabels: Record<string, string> = {
-    'round-robin': 'Round Robin',
+    'round-robin': 'Rodízio',
     'manual': 'Manual',
     'least-busy': 'Menor fila',
     'first-available': 'Primeiro disponível',
-    'keyword': 'Por palavra-chave',
-    'schedule': 'Por horário',
   }
 
   const distributionDescriptions: Record<string, string> = {
-    'round-robin': 'Distribui conversas igualmente entre os membros',
-    'manual': 'Atendente escolhe manualmente qual conversa atender',
-    'least-busy': 'Envia para o atendente com menos conversas abertas',
-    'first-available': 'Envia para o primeiro atendente online disponível',
-    'keyword': 'Direciona com base em palavras-chave da mensagem',
-    'schedule': 'Distribui conforme horário de trabalho dos atendentes',
+    'round-robin': 'Alterna entre os atendentes online, um de cada vez',
+    'manual': 'A conversa fica na fila do time e qualquer atendente assume',
+    'least-busy': 'Envia para o atendente online com menos conversas abertas',
+    'first-available': 'Envia sempre para o primeiro atendente online, na ordem em que entraram no time',
   }
 
   return (
@@ -269,7 +265,7 @@ function TeamFormModal({
 }) {
   const [name, setName] = useState(team?.name || '')
   const [description, setDescription] = useState(team?.description || '')
-  const [distributionRule, setDistributionRule] = useState(team?.distribution_rule || 'round-robin')
+  const [distributionRule, setDistributionRule] = useState(team?.distribution_rule || 'manual')
 
   return (
     <div className="fixed inset-0 bg-black/50 flex items-center justify-center z-50 p-4">

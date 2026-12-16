@@ -4,7 +4,7 @@ import { useEffect, useState } from 'react'
 import api from '@/lib/api'
 import { useQuery } from '@tanstack/react-query'
 import toast from 'react-hot-toast'
-import { Plus, MoreVertical, DollarSign, Users, Edit2, Trash2, X, GripVertical } from 'lucide-react'
+import { Plus, DollarSign, Users, Trash2, Trophy, Undo2, X } from 'lucide-react'
 
 interface FunnelStage {
   id: string
@@ -31,6 +31,7 @@ interface Deal {
   title: string
   value: number
   status: string
+  loss_reason?: string
   stage_id: string
   contact_name?: string
   assigned_to_name?: string
@@ -102,6 +103,17 @@ export default function FunnelsPage() {
       fetchFunnels() // Update counts
     } catch {
       toast.error('Erro ao mover')
+    }
+  }
+
+  const setDealWon = async (dealId: string, won: boolean) => {
+    try {
+      await api.put(`/deals/${dealId}`, { status: won ? 'won' : 'open' })
+      toast.success(won ? 'Venda registrada' : 'Oportunidade reaberta')
+      fetchDealsQuery()
+      fetchFunnels()
+    } catch {
+      toast.error('Erro ao atualizar a oportunidade')
     }
   }
 
@@ -202,7 +214,9 @@ export default function FunnelsPage() {
         <div className="flex-1 overflow-x-auto">
           <div className="flex gap-4 h-full min-w-max pb-4">
             {(selectedFunnel.stages || []).map((stage) => {
-              const stageDeals = deals.filter((d) => d.stage_id === stage.id && d.status === 'open')
+              const stageDeals = deals.filter((d) => d.stage_id === stage.id && (
+                d.status === 'open' || d.status === 'won' || (stage.is_lost && d.status === 'lost' && d.loss_reason !== 'Removido')
+              ))
               const stageValue = stageDeals.reduce((sum, d) => sum + d.value, 0)
 
               return (
@@ -258,6 +272,22 @@ export default function FunnelsPage() {
                           <p className="text-sm font-semibold text-green-600 mt-2">
                             R$ {deal.value.toLocaleString('pt-BR', { minimumFractionDigits: 2 })}
                           </p>
+                        )}
+                        {deal.status === 'won' ? (
+                          <div className="mt-2 flex items-center justify-between">
+                            <span className="inline-flex items-center gap-1 rounded-full bg-green-100 px-2 py-0.5 text-xs font-medium text-green-700">
+                              <Trophy size={10} /> Venda ganha
+                            </span>
+                            {!stage.is_won && (
+                              <button onClick={() => setDealWon(deal.id, false)} className="inline-flex items-center gap-1 text-xs text-gray-400 hover:text-gray-600">
+                                <Undo2 size={10} /> Reabrir
+                              </button>
+                            )}
+                          </div>
+                        ) : deal.status === 'open' && (
+                          <button onClick={() => setDealWon(deal.id, true)} className="mt-2 inline-flex items-center gap-1 text-xs font-medium text-green-600 hover:text-green-700">
+                            <Trophy size={10} /> Marcar como ganha
+                          </button>
                         )}
                         {deal.assigned_to_name && (
                           <div className="mt-2 flex items-center gap-1">
@@ -321,14 +351,14 @@ export default function FunnelsPage() {
 function CreateFunnelModal({ onClose, onCreated }: { onClose: () => void; onCreated: () => void }) {
   const [name, setName] = useState('')
   const [stages, setStages] = useState([
-    { name: 'Novo Lead', color: '#3B82F6' },
-    { name: 'Qualificação', color: '#F59E0B' },
-    { name: 'Proposta', color: '#8B5CF6' },
-    { name: 'Fechamento', color: '#10B981' },
+    { name: 'Novo Lead', color: '#3B82F6', is_won: false, is_lost: false },
+    { name: 'Qualificação', color: '#F59E0B', is_won: false, is_lost: false },
+    { name: 'Proposta', color: '#8B5CF6', is_won: false, is_lost: false },
+    { name: 'Venda ganha', color: '#10B981', is_won: true, is_lost: false },
   ])
   const [saving, setSaving] = useState(false)
 
-  const addStage = () => setStages([...stages, { name: '', color: '#6B7280' }])
+  const addStage = () => setStages([...stages, { name: '', color: '#6B7280', is_won: false, is_lost: false }])
   const removeStage = (i: number) => setStages(stages.filter((_, idx) => idx !== i))
 
   const handleCreate = async () => {
@@ -392,6 +422,20 @@ function CreateFunnelModal({ onClose, onCreated }: { onClose: () => void; onCrea
                     className="input flex-1"
                     placeholder={`Etapa ${i + 1}`}
                   />
+                  <select
+                    aria-label={`Tipo da etapa ${i + 1}`}
+                    value={stage.is_won ? 'won' : stage.is_lost ? 'lost' : 'open'}
+                    onChange={(e) => {
+                      const newStages = [...stages]
+                      newStages[i] = { ...newStages[i], is_won: e.target.value === 'won', is_lost: e.target.value === 'lost' }
+                      setStages(newStages)
+                    }}
+                    className="input w-32"
+                  >
+                    <option value="open">Em andamento</option>
+                    <option value="won">Ganho</option>
+                    <option value="lost">Perda</option>
+                  </select>
                   {stages.length > 2 && (
                     <button onClick={() => removeStage(i)} className="text-red-400 hover:text-red-600">
                       <X size={16} />

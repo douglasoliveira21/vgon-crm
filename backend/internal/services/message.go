@@ -86,7 +86,7 @@ func (s *MessageService) GetConversationMessages(conversationID, companyID strin
 			   m.external_id, COALESCE(m.status, 'sent'), COALESCE(m.is_private, false), COALESCE(m.metadata, '{}'::jsonb), COALESCE(m.created_at, NOW()),
 			   CASE
 			     WHEN m.sender_type = 'bot' THEN COALESCE(NULLIF(m.metadata ->> 'bot_name', ''), 'Assistente')
-			     ELSE COALESCE(u.name, c.name, 'Contato')
+			     ELSE COALESCE(u.name, NULLIF(m.metadata ->> 'sender_name', ''), c.name, 'Contato')
 			   END as sender_name,
 			   COALESCE(u.avatar_url, c.avatar_url) as sender_avatar_url,
 			   m.reply_to_content, m.reply_to_sender
@@ -193,6 +193,47 @@ func (s *MessageService) SaveAndSendMessage(companyID, userID string, req *SendT
 	return msg, nil
 }
 
+// conversationVisibilityFilter restricts conversations "c" to what the user in
+// argument argIdx may open. Managers get no filter.
+func conversationVisibilityFilter(role string, argIdx int) string {
+	if role == "supervisor" {
+		return fmt.Sprintf(` AND c.team_id IS NOT NULL AND EXISTS (
+			SELECT 1 FROM team_users visible_tu
+			WHERE visible_tu.team_id = c.team_id AND visible_tu.user_id = $%d AND COALESCE(visible_tu.is_supervisor, false) = true
+		)`, argIdx)
+	}
+	return fmt.Sprintf(` AND (
+		c.assigned_to = $%d
+		OR (c.assigned_to IS NULL AND c.team_id IS NOT NULL AND EXISTS (
+			SELECT 1 FROM team_users visible_tu WHERE visible_tu.team_id = c.team_id AND visible_tu.user_id = $%d
+		))
+		OR (c.assigned_to IS NULL AND c.team_id IS NULL)
+	)`, argIdx, argIdx)
+}
+
+// UnreadCounts feeds the badges of the conversation tabs, counting only what
+// each tab would list for this user.
+func (s *MessageService) UnreadCounts(companyID, userID, role string) (mine, unassigned, all int, err error) {
+	restricted := role == "agent" || role == "supervisor"
+	filter := ""
+	if restricted {
+		filter = conversationVisibilityFilter(role, 2)
+	}
+	// An attendant's "unassigned" tab leaves out the team queues.
+	unassignedOnly := "c.assigned_to IS NULL"
+	if role == "agent" {
+		unassignedOnly += " AND c.team_id IS NULL"
+	}
+	err = s.db.QueryRow(`
+		SELECT COALESCE(SUM(c.unread_count) FILTER (WHERE c.assigned_to = $2), 0),
+		       COALESCE(SUM(c.unread_count) FILTER (WHERE `+unassignedOnly+`), 0),
+		       COALESCE(SUM(c.unread_count), 0)
+		FROM conversations c
+		WHERE c.company_id = $1 AND c.status IN ('open', 'in_progress', 'pending')`+filter,
+		companyID, userID).Scan(&mine, &unassigned, &all)
+	return mine, unassigned, all, err
+}
+
 // GetConversations returns conversations for a company
 func (s *MessageService) GetConversations(companyID string, status string, assignedTo string, teamID string, channelID string, unassigned bool, limit, offset int, conversationIDs ...string) ([]models.Conversation, error) {
 	if limit == 0 {
@@ -249,20 +290,7 @@ func (s *MessageService) GetConversations(companyID string, status string, assig
 		visibilityRole = conversationIDs[3]
 	}
 	if visibilityUserID != "" {
-		if visibilityRole == "supervisor" {
-			query += fmt.Sprintf(` AND c.team_id IS NOT NULL AND EXISTS (
-				SELECT 1 FROM team_users visible_tu
-				WHERE visible_tu.team_id = c.team_id AND visible_tu.user_id = $%d AND COALESCE(visible_tu.is_supervisor, false) = true
-			)`, argIdx)
-		} else {
-			query += fmt.Sprintf(` AND (
-			c.assigned_to = $%d
-			OR (c.assigned_to IS NULL AND c.team_id IS NOT NULL AND EXISTS (
-				SELECT 1 FROM team_users visible_tu WHERE visible_tu.team_id = c.team_id AND visible_tu.user_id = $%d
-			))
-			OR (c.assigned_to IS NULL AND c.team_id IS NULL)
-		)`, argIdx, argIdx)
-		}
+		query += conversationVisibilityFilter(visibilityRole, argIdx)
 		args = append(args, visibilityUserID)
 		argIdx++
 	}
@@ -488,6 +516,9 @@ func (s *MessageService) TransferConversation(conversationID, companyID string, 
 	}
 	// After the commit, so clients never see a transfer that was rolled back.
 	s.publishConversationState(companyID, conversationID)
+	if toTeamID != nil && toUserID == nil {
+		distributeConversation(s.db, s.wsHub, companyID, conversationID)
+	}
 	return nil
 }
 
@@ -539,7 +570,9 @@ func publishConversationState(db *sql.DB, hub *websocket.Hub, companyID, convers
 	})
 }
 
-// CloseConversation marks a conversation as resolved
+// CloseConversation marks a conversation as resolved. The team is kept: it is
+// what lets the supervisor see the finished conversation, and without it any
+// attendant of the company could open it.
 func (s *MessageService) CloseConversation(conversationID, companyID string) error {
 	tx, err := s.db.Begin()
 	if err != nil {
@@ -552,7 +585,6 @@ func (s *MessageService) CloseConversation(conversationID, companyID string) err
 		SET status = 'resolved',
 			resolved_at = NOW(),
 			assigned_to = NULL,
-			team_id = NULL,
 			updated_at = NOW()
 		WHERE id = $1 AND company_id = $2
 	`, conversationID, companyID)

@@ -58,7 +58,9 @@ func (q *JobQueue) Enqueue(companyID, jobType, idempotencyKey string, payload in
 			(id, company_id, job_type, idempotency_key, payload, available_at)
 		VALUES ($1, NULLIF($2, '')::uuid, $3, $4, $5, $6)
 		ON CONFLICT (job_type, idempotency_key) DO UPDATE SET
-			available_at = LEAST(durable_jobs.available_at, EXCLUDED.available_at),
+			-- The latest request wins. Keeping the earliest date made a
+			-- campaign moved to a later day still go out on the first one.
+			available_at = EXCLUDED.available_at,
 			status = CASE WHEN durable_jobs.status IN ('completed', 'dead') THEN 'pending' ELSE durable_jobs.status END,
 			attempts = CASE WHEN durable_jobs.status IN ('completed', 'dead') THEN 0 ELSE durable_jobs.attempts END,
 			completed_at = CASE WHEN durable_jobs.status IN ('completed', 'dead') THEN NULL ELSE durable_jobs.completed_at END,

@@ -789,9 +789,21 @@ func AdminResetUserPassword(svc *services.Container) fiber.Handler {
 		if rowsAffected == 0 {
 			return c.Status(fiber.StatusNotFound).JSON(fiber.Map{"error": "User not found"})
 		}
+		if err := revokeUserSessions(svc.DB, userID); err != nil {
+			log.Printf("[ADMIN] failed to revoke sessions of user %s: %v", userID, err)
+			return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "Senha alterada, mas não foi possível encerrar as sessões abertas"})
+		}
 
 		return c.JSON(fiber.Map{"message": "Password updated successfully"})
 	}
+}
+
+// revokeUserSessions signs the user out everywhere. The role travels inside
+// the session, so whoever lost a role (or had the password reset) kept the old
+// access for as long as a session stayed open.
+func revokeUserSessions(db *sql.DB, userID string) error {
+	_, err := db.Exec("UPDATE refresh_tokens SET revoked_at = NOW() WHERE user_id = $1 AND revoked_at IS NULL", userID)
+	return err
 }
 
 // AdminUpdateUser updates a user's details
@@ -809,6 +821,20 @@ func AdminUpdateUser(svc *services.Container) fiber.Handler {
 		if err := c.BodyParser(&req); err != nil {
 			return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "Invalid request"})
 		}
+
+		var currentRole string
+		var currentActive, currentSuperAdmin bool
+		if err := svc.DB.QueryRow(`
+			SELECT COALESCE(r.slug, ''), COALESCE(u.is_active, true), COALESCE(u.is_super_admin, false)
+			FROM users u LEFT JOIN roles r ON r.id = u.role_id WHERE u.id = $1
+		`, userID).Scan(&currentRole, &currentActive, &currentSuperAdmin); err == sql.ErrNoRows {
+			return c.Status(fiber.StatusNotFound).JSON(fiber.Map{"error": "User not found"})
+		} else if err != nil {
+			return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "Failed to load user"})
+		}
+		accessChanged := (req.Role != nil && *req.Role != currentRole) ||
+			(req.Role == nil && req.IsSuperAdmin != nil && *req.IsSuperAdmin != currentSuperAdmin) ||
+			(req.IsActive != nil && !*req.IsActive && currentActive)
 
 		updates := []string{}
 		args := []interface{}{}
@@ -865,12 +891,19 @@ func AdminUpdateUser(svc *services.Container) fiber.Handler {
 		if err != nil {
 			return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "Failed to update user"})
 		}
+		if accessChanged {
+			if err := revokeUserSessions(svc.DB, userID); err != nil {
+				log.Printf("[ADMIN] failed to revoke sessions of user %s: %v", userID, err)
+				return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "Usuário alterado, mas não foi possível encerrar as sessões abertas"})
+			}
+		}
 
 		return c.JSON(fiber.Map{"message": "User updated successfully"})
 	}
 }
 
-// AdminDeleteUser permanently deletes a user and user-owned history.
+// AdminDeleteUser permanently deletes a user. What they wrote to customers is
+// the company's history, so the messages stay, signed with the name.
 func AdminDeleteUser(svc *services.Container) fiber.Handler {
 	return func(c *fiber.Ctx) error {
 		userID := c.Params("userId")
@@ -899,8 +932,8 @@ func AdminDeleteUser(svc *services.Container) fiber.Handler {
 		defer tx.Rollback()
 
 		cleanupStatements := []string{
-			`DELETE FROM message_attachments WHERE message_id IN (SELECT id FROM messages WHERE company_id = $2 AND sender_type = 'user' AND sender_id = $1::uuid)`,
-			`DELETE FROM messages WHERE company_id = $2 AND sender_type = 'user' AND sender_id = $1::uuid`,
+			`UPDATE messages m SET metadata = COALESCE(m.metadata, '{}'::jsonb) || jsonb_build_object('sender_name', u.name)
+			 FROM users u WHERE u.id = $1::uuid AND m.company_id = $2 AND m.sender_type = 'user' AND m.sender_id = u.id`,
 		}
 
 		for _, stmt := range cleanupStatements {

@@ -129,7 +129,7 @@ export default function TenantUsersPage() {
   }
 
   const handleDeleteUser = async (user: TenantUser) => {
-    if (!confirm(`Excluir permanentemente o usuário "${user.name}" e seus históricos vinculados? Esta ação não pode ser desfeita.`)) return
+    if (!confirm(`Excluir permanentemente o usuário "${user.name}" ? As mensagens enviadas por ele continuam no histórico dos clientes. Esta ação não pode ser desfeita.`)) return
     try {
       await api.delete(`/admin/users/${user.id}`)
       toast.success('Usuário excluído permanentemente')

@@ -56,11 +56,12 @@ func GetConversationCounts(svc *services.Container) fiber.Handler {
 		companyID := c.Locals("company_id").(string)
 		userID := c.Locals("user_id").(string)
 
-		var mineUnread, unassignedUnread, allUnread int
-
-		svc.DB.QueryRow(`SELECT COALESCE(SUM(unread_count), 0) FROM conversations WHERE company_id = $1 AND assigned_to = $2 AND status IN ('open','in_progress','pending')`, companyID, userID).Scan(&mineUnread)
-		svc.DB.QueryRow(`SELECT COALESCE(SUM(unread_count), 0) FROM conversations WHERE company_id = $1 AND assigned_to IS NULL AND status IN ('open','in_progress','pending')`, companyID).Scan(&unassignedUnread)
-		svc.DB.QueryRow(`SELECT COALESCE(SUM(unread_count), 0) FROM conversations WHERE company_id = $1 AND status IN ('open','in_progress','pending')`, companyID).Scan(&allUnread)
+		roleSlug, _ := c.Locals("role_slug").(string)
+		mineUnread, unassignedUnread, allUnread, err := svc.Message.UnreadCounts(companyID, userID, roleSlug)
+		if err != nil {
+			log.Printf("[CONVERSATIONS] failed to count unread for user %s: %v", userID, err)
+			return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "Não foi possível contar as conversas"})
+		}
 
 		return c.JSON(fiber.Map{
 			"mine":       mineUnread,

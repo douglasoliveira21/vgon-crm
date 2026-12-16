@@ -1711,9 +1711,8 @@ func extractInteractiveResponseContent(message map[string]interface{}) string {
 			}
 		}
 		if native, ok := response["nativeFlowResponseMessage"].(map[string]interface{}); ok {
-			if value := firstNonEmptyString(native, "name"); value != "" {
-				return value
-			}
+			// paramsJson holds the chosen option; "name" is only the kind of
+			// button ("quick_reply"), which no menu recognises.
 			if rawParams := firstNonEmptyString(native, "paramsJson"); rawParams != "" {
 				var params map[string]interface{}
 				if err := json.Unmarshal([]byte(rawParams), &params); err == nil {
@@ -1721,6 +1720,9 @@ func extractInteractiveResponseContent(message map[string]interface{}) string {
 						return value
 					}
 				}
+			}
+			if value := firstNonEmptyString(native, "name"); value != "" {
+				return value
 			}
 		}
 	}

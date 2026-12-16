@@ -2196,6 +2196,7 @@ func (e *BotEngine) nodeTransferTeam(node BotNode, companyID, conversationID str
 	// The bot writes the team straight to the table, so without this nobody
 	// open in the chat saw the transfer until they reloaded.
 	publishConversationState(e.db, e.wsHub, companyID, conversationID)
+	distributeConversation(e.db, e.wsHub, companyID, conversationID)
 
 	return nil
 }
@@ -2366,7 +2367,7 @@ func (e *BotEngine) nodeGLPICheckCNPJ(companyID, conversationID, contactID, inst
 func (e *BotEngine) nodeEnd(node BotNode, companyID, conversationID string) error {
 	closeConv, _ := node.Data["close_conversation"].(bool)
 	if closeConv {
-		_, err := e.db.Exec("UPDATE conversations SET status = 'resolved', resolved_at = NOW(), assigned_to = NULL, team_id = NULL, updated_at = NOW() WHERE id = $1 AND company_id = $2", conversationID, companyID)
+		_, err := e.db.Exec("UPDATE conversations SET status = 'resolved', resolved_at = NOW(), assigned_to = NULL, updated_at = NOW() WHERE id = $1 AND company_id = $2", conversationID, companyID)
 		if err != nil {
 			return err
 		}
