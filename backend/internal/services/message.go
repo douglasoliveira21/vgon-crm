@@ -438,7 +438,7 @@ func (s *MessageService) GetConversations(companyID string, status string, assig
 		argIdx++
 	}
 
-	query += " ORDER BY c.last_message_at DESC NULLS LAST"
+	query += " ORDER BY c.last_message_at DESC NULLS LAST, c.id"
 	query += fmt.Sprintf(" LIMIT $%d OFFSET $%d", argIdx, argIdx+1)
 	args = append(args, limit, offset)
 

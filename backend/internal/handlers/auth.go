@@ -47,6 +47,7 @@ func AuthLogin(svc *services.Container) fiber.Handler {
 				})
 			}
 			if errors.Is(err, services.ErrInvalidTwoFactorCode) {
+				recordLoginEvent(svc, c, req.Email, false, err.Error(), "", "")
 				return c.Status(fiber.StatusUnauthorized).JSON(fiber.Map{
 					"error": "Código de autenticação inválido",
 					"code":  "invalid_two_factor_code",

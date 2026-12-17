@@ -177,6 +177,8 @@ func (q *JobQueue) claim(ctx context.Context) (claimedJob, error) {
 		SELECT id, job_type, payload, attempts, max_attempts, available_at::text
 		FROM durable_jobs
 		WHERE status = 'pending' AND available_at <= NOW()
+		  -- A suspended company stands still; its work goes on if it comes back.
+		  AND NOT EXISTS (SELECT 1 FROM companies co WHERE co.id = durable_jobs.company_id AND co.is_active = false)
 		ORDER BY available_at, created_at
 		FOR UPDATE SKIP LOCKED
 		LIMIT 1

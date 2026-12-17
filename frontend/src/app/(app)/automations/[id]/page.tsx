@@ -44,7 +44,7 @@ import {
   Copy,
   Settings,
 } from 'lucide-react'
-import { BlockSettings, WeekdayPicker, hasBlockSettings } from './block-settings'
+import { BlockSettings, RemoveOptionButton, WeekdayPicker, hasBlockSettings } from './block-settings'
 
 // Node categories and types
 const NODE_CATEGORIES = [
@@ -236,6 +236,30 @@ function numberMenuEdges(edges: Edge[], nodes: Node[]): Edge[] {
       })
   })
   return labels.size ? edges.map((e) => (labels.has(e.id) ? { ...e, label: labels.get(e.id) } : e)) : edges
+}
+
+// Takes an option out of a menu together with its connection, and moves the
+// numbers of the ones after it, so each option keeps leading to the same block.
+function removeMenuOption(edges: Edge[], nodeId: string, options: string[], index: number): Edge[] {
+  const removed = index + 1
+  const blank = (position: number) => position <= options.length && !String(options[position - 1] || '').trim()
+  const numbers = new Set(edges.filter((e) => e.source === nodeId).map((e) => menuBranchNumber(e.label)))
+  // Which option each connection serves, the same way the bot engine decides.
+  const owner = new Map<number, number>()
+  let shown = 0
+  options.forEach((_, i) => {
+    if (blank(i + 1)) return
+    shown++
+    if (numbers.has(i + 1)) owner.set(i + 1, i + 1)
+    else if (numbers.has(shown) && blank(shown)) owner.set(shown, i + 1)
+  })
+  return edges.flatMap((edge) => {
+    const number = edge.source === nodeId ? menuBranchNumber(edge.label) : 0
+    if (!number) return [edge]
+    const serves = owner.get(number) ?? number
+    if (serves === removed) return []
+    return [{ ...edge, label: `Opção ${serves > removed ? serves - 1 : serves}` }]
+  })
 }
 
 // The first branch not drawn yet: counting the outputs gave a redrawn ENTÃO the
@@ -448,6 +472,12 @@ export default function FlowEditorPage() {
       }
       return n
     }))
+  }
+
+  const removeNodeOption = (nodeId: string, key: 'options' | 'buttons', index: number) => {
+    const options: string[] = nodes.find((n) => n.id === nodeId)?.data?.config?.[key] || []
+    setEdges((eds) => removeMenuOption(eds, nodeId, options, index))
+    updateNodeConfig(nodeId, { [key]: options.filter((_, i) => i !== index) })
   }
 
   // Derive the current selected node from the nodes array (always up to date)
@@ -845,6 +875,7 @@ export default function FlowEditorPage() {
                 users={users}
                 teams={teams}
                 onUpdate={(config) => updateNodeConfig(currentSelectedNode.id, config)}
+                onRemoveOption={(key, index) => removeNodeOption(currentSelectedNode.id, key, index)}
               />
             </div>
           </div>
@@ -860,11 +891,13 @@ function NodeConfigPanel({
   users,
   teams,
   onUpdate,
+  onRemoveOption,
 }: {
   node: Node
   users: AutomationUser[]
   teams: AutomationTeam[]
   onUpdate: (config: Record<string, any>) => void
+  onRemoveOption: (key: 'options' | 'buttons', index: number) => void
 }) {
   const nodeType = node.data?.nodeType || ''
   const config = node.data?.config || {}
@@ -877,7 +910,7 @@ function NodeConfigPanel({
   })
 
   if (hasBlockSettings(nodeType)) {
-    return <BlockSettings key={node.id} nodeType={nodeType} config={config} users={users} onUpdate={onUpdate} />
+    return <BlockSettings key={node.id} nodeType={nodeType} config={config} users={users} onUpdate={onUpdate} onRemoveOption={onRemoveOption} />
   }
 
   // --- TRIGGER NODES ---
@@ -1090,18 +1123,20 @@ function NodeConfigPanel({
           <div>
             <label className="block text-xs font-medium text-gray-600 dark:text-gray-300 mb-1">Opções</label>
             {(config.options || ['']).map((opt: string, i: number) => (
-              <input
-                key={i}
-                type="text"
-                value={opt}
-                onChange={(e) => {
-                  const newOpts = [...(config.options || [''])]
-                  newOpts[i] = e.target.value
-                  onUpdate({ options: newOpts })
-                }}
-                className="input text-sm mb-1 dark:bg-gray-800 dark:text-gray-100 dark:border-gray-700 dark:placeholder-gray-500"
-                placeholder={`Opção ${i + 1}`}
-              />
+              <div key={i} className="mb-1 flex items-center gap-1">
+                <input
+                  type="text"
+                  value={opt}
+                  onChange={(e) => {
+                    const newOpts = [...(config.options || [''])]
+                    newOpts[i] = e.target.value
+                    onUpdate({ options: newOpts })
+                  }}
+                  className="input text-sm dark:bg-gray-800 dark:text-gray-100 dark:border-gray-700 dark:placeholder-gray-500"
+                  placeholder={`Opção ${i + 1}`}
+                />
+                {(config.options?.length || 0) > 1 && <RemoveOptionButton position={i + 1} onClick={() => onRemoveOption('options', i)} />}
+              </div>
             ))}
             <button
               onClick={() => onUpdate({ options: [...(config.options || ['']), ''] })}

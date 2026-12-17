@@ -47,7 +47,7 @@ func TestReactivatedTenantIsNotErased(t *testing.T) {
 	e.ok(root, "PUT", "/api/admin/tenants/"+edited, fiber.Map{"name": "Del", "is_active": true})
 	e.ok(root, "PUT", "/api/admin/tenants/"+renamed, fiber.Map{"name": "Outro", "is_active": false})
 	e.want("date cleared", e.text(`SELECT deletion_scheduled_at IS NULL FROM companies WHERE id = $1`, edited), "true")
-	if err := PurgeExpiredTenants(e.db); err != nil {
+	if err := PurgeExpiredTenants(e.svc); err != nil {
 		t.Fatal(err)
 	}
 	for id, left := range map[string]string{edited: "1", alreadyActive: "1", abandoned: "0", renamed: "0"} {

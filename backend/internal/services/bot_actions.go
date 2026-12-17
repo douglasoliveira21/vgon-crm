@@ -20,6 +20,9 @@ import (
 // startFlowsFor starts the company's active flows of the given trigger types
 // on a conversation. It serves events other than an incoming message.
 func (e *BotEngine) startFlowsFor(companyID, conversationID string, triggerTypes []string, matches func([]BotNode) bool) {
+	if CompanySuspended(e.db, companyID) {
+		return
+	}
 	var contactID, phone, instanceName string
 	err := e.db.QueryRow(`
 		SELECT COALESCE(c.contact_id::text, ''), COALESCE(ct.phone, ''), COALESCE(wi.instance_name, '')

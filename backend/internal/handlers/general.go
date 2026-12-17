@@ -1055,6 +1055,12 @@ func PublishBotFlow(svc *services.Container) fiber.Handler {
 			return c.Status(500).JSON(fiber.Map{"error": "Erro ao publicar"})
 		}
 		defer tx.Rollback()
+		var nodes, edges []byte
+		if err := tx.QueryRow("SELECT COALESCE(nodes, '[]'::jsonb), COALESCE(edges, '[]'::jsonb) FROM bot_flows WHERE id = $1 AND company_id = $2", flowID, companyID).Scan(&nodes, &edges); err == nil {
+			if problem := services.FlowProblem(nodes, edges); problem != "" {
+				return c.Status(400).JSON(fiber.Map{"error": problem})
+			}
+		}
 		_, err = tx.Exec(`
 			INSERT INTO bot_flow_versions
 				(id, flow_id, company_id, version, name, bot_name, description, trigger_type,
@@ -2134,6 +2140,10 @@ func runCampaignSender(ctx context.Context, svc *services.Container, campaignID,
 		}
 		if status != "sending" {
 			return nil
+		}
+		if services.CompanySuspended(svc.DB, companyID) {
+			// Back to the queue, which holds it until the company returns.
+			return errors.New("empresa suspensa")
 		}
 		_, _ = svc.DB.ExecContext(ctx, `
 			UPDATE campaign_contacts cc SET status = 'failed', locked_at = NULL,

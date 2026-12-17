@@ -39,17 +39,17 @@ func MediaProxy(svc *services.Container) fiber.Handler {
 		}
 
 		// Get message media URL and instance
-		var mediaURL, messageType string
+		var mediaURL, messageType, senderType string
 		var mediaFilename sql.NullString
 		var instanceName sql.NullString
 		err = svc.DB.QueryRow(`
-			SELECT m.media_url, wi.instance_name, m.message_type, m.media_filename
+			SELECT m.media_url, wi.instance_name, m.message_type, m.media_filename, COALESCE(m.sender_type, '')
 			FROM messages m
 			JOIN conversations conv ON m.conversation_id = conv.id
 			LEFT JOIN channels ch ON conv.channel_id = ch.id
 			LEFT JOIN whatsapp_instances wi ON wi.channel_id = ch.id
 			WHERE m.id = $1 AND m.company_id = $2 AND m.media_url IS NOT NULL
-		`, messageID, companyID).Scan(&mediaURL, &instanceName, &messageType, &mediaFilename)
+		`, messageID, companyID).Scan(&mediaURL, &instanceName, &messageType, &mediaFilename, &senderType)
 
 		if err != nil {
 			return c.Status(fiber.StatusNotFound).JSON(fiber.Map{"error": "Media not found"})
@@ -91,7 +91,8 @@ func MediaProxy(svc *services.Container) fiber.Handler {
 			log.Printf("[MEDIA] Failed to get media via Evolution API for %s: %v", messageID, err)
 
 			// Fallback: try to fetch the media URL directly
-			if !allowedMediaURL(mediaURL, svc.Config.EvolutionAPIURL) {
+			botLink := senderType == "bot" && services.ValidatePublicURL(mediaURL) == nil
+			if !botLink && !allowedMediaURL(mediaURL, svc.Config.EvolutionAPIURL) {
 				return c.Status(fiber.StatusBadGateway).JSON(fiber.Map{"error": "Origem da mídia não permitida"})
 			}
 			client := &http.Client{
@@ -102,6 +103,11 @@ func MediaProxy(svc *services.Container) fiber.Handler {
 					}
 					return nil
 				},
+			}
+			if botLink {
+				// A link typed in the flow may point anywhere on the internet,
+				// never at this server's own network.
+				client = services.NewGuardedHTTPClient(30 * time.Second)
 			}
 			resp, err := client.Get(mediaURL)
 			if err != nil {
@@ -114,7 +120,7 @@ func MediaProxy(svc *services.Container) fiber.Handler {
 			}
 
 			contentType := resp.Header.Get("Content-Type")
-			if contentType == "" {
+			if contentType == "" || botLink { // another site does not choose how our pages open its file
 				contentType = getMimeType(messageType)
 			}
 

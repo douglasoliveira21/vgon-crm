@@ -536,6 +536,9 @@ func UpdateContactConsent(svc *services.Container) fiber.Handler {
 		}
 
 		contact, err := updateContactConsentState(svc.DB, companyID, contactID, userID, body.Status, body.Source, body.Reason, body.ConsentText)
+		if errors.Is(err, sql.ErrNoRows) {
+			return c.Status(fiber.StatusNotFound).JSON(fiber.Map{"error": "Contato não encontrado"})
+		}
 		if err != nil {
 			return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": err.Error()})
 		}
@@ -648,11 +651,11 @@ func updateContactConsentState(db *sql.DB, companyID, contactID, userID, status,
 	shouldOptOut := status == "opted_out" || status == "revoked"
 	_, err := db.Exec(`
 		UPDATE contacts
-		SET consent_status = $1,
+		SET consent_status = $1::text,
 			consent_source = NULLIF($2, ''),
 			consent_text = NULLIF($3, ''),
-			consent_given_at = CASE WHEN $1 = 'granted' THEN COALESCE(consent_given_at, NOW()) ELSE consent_given_at END,
-			consent_revoked_at = CASE WHEN $1 IN ('revoked', 'opted_out') THEN NOW() WHEN $1 = 'granted' THEN NULL ELSE consent_revoked_at END,
+			consent_given_at = CASE WHEN $1::text = 'granted' THEN COALESCE(consent_given_at, NOW()) ELSE consent_given_at END,
+			consent_revoked_at = CASE WHEN $1::text IN ('revoked', 'opted_out') THEN NOW() WHEN $1::text = 'granted' THEN NULL ELSE consent_revoked_at END,
 			consent_updated_by = NULLIF($4, '')::uuid,
 			is_opted_out = $5,
 			opted_out_at = CASE WHEN $5 THEN NOW() ELSE NULL END,

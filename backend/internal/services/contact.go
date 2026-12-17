@@ -101,7 +101,7 @@ func (s *ContactService) GetContacts(companyID string, search string, limit, off
 		dataArgIdx += 2
 	}
 
-	query += " ORDER BY LOWER(COALESCE(NULLIF(c.name, ''), NULLIF(c.phone, ''), NULLIF(c.email, ''), '')), c.created_at DESC"
+	query += " ORDER BY LOWER(COALESCE(NULLIF(c.name, ''), NULLIF(c.phone, ''), NULLIF(c.email, ''), '')), c.created_at DESC, c.id"
 	query += fmt.Sprintf(" LIMIT $%d OFFSET $%d", dataArgIdx, dataArgIdx+1)
 	dataArgs = append(dataArgs, limit, offset)
 
@@ -390,7 +390,8 @@ func (s *ContactService) DeleteContacts(contactIDs []string, companyID string) (
 		  WHERE company_id = $1 AND contact_id = ANY($2::uuid[])`, []interface{}{companyID, ids}},
 		{"call_records", `UPDATE call_records SET contact_id = NULL
 		  WHERE company_id = $1 AND contact_id = ANY($2::uuid[])`, []interface{}{companyID, ids}},
-		{"bot_executions", `UPDATE bot_executions execution SET contact_id = NULL
+		{"bot_executions", `UPDATE bot_executions execution SET contact_id = NULL,
+		    context = COALESCE(execution.context, '{}'::jsonb) - 'variables' - 'last_response' - 'external_result'
 		  FROM bot_flows flow
 		  WHERE execution.flow_id = flow.id AND flow.company_id = $1
 		    AND execution.contact_id = ANY($2::uuid[])`, []interface{}{companyID, ids}},

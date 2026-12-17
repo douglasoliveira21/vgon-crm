@@ -3,10 +3,11 @@
 import { useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import toast from 'react-hot-toast'
+import { X } from 'lucide-react'
 import api from '@/lib/api'
 
 type Config = Record<string, any>
-type Props = { config: Config; onUpdate: (config: Config) => void }
+type Props = { config: Config; onUpdate: (config: Config) => void; onRemoveOption?: (key: 'options' | 'buttons', index: number) => void }
 type Person = { id: string; name: string; email: string }
 type Funnel = { id: string; name: string; stages?: { id: string; name: string }[] }
 
@@ -104,7 +105,15 @@ function MediaSettings({ nodeType, config, onUpdate }: Props & { nodeType: strin
   )
 }
 
-function ListSettings({ config, onUpdate }: Props) {
+export function RemoveOptionButton({ position, onClick }: { position: number; onClick: () => void }) {
+  return (
+    <button type="button" onClick={onClick} title="Remover opção e a ligação dela" aria-label={`Remover opção ${position}`} className="shrink-0 rounded p-1 text-gray-400 hover:text-red-600">
+      <X size={14} />
+    </button>
+  )
+}
+
+function ListSettings({ config, onUpdate, onRemoveOption }: Props) {
   const options: string[] = config.options?.length ? config.options : ['']
   return (
     <div className="space-y-3">
@@ -112,15 +121,17 @@ function ListSettings({ config, onUpdate }: Props) {
       <div>
         <Label>Opções</Label>
         {options.map((option, index) => (
-          <input
-            key={index}
-            type="text"
-            value={option}
-            aria-label={`Opção ${index + 1}`}
-            onChange={(e) => onUpdate({ options: options.map((item, i) => (i === index ? e.target.value : item)) })}
-            className="input mb-1 text-sm"
-            placeholder={`Opção ${index + 1}`}
-          />
+          <div key={index} className="mb-1 flex items-center gap-1">
+            <input
+              type="text"
+              value={option}
+              aria-label={`Opção ${index + 1}`}
+              onChange={(e) => onUpdate({ options: options.map((item, i) => (i === index ? e.target.value : item)) })}
+              className="input text-sm"
+              placeholder={`Opção ${index + 1}`}
+            />
+            {options.length > 1 && onRemoveOption && <RemoveOptionButton position={index + 1} onClick={() => onRemoveOption('options', index)} />}
+          </div>
         ))}
         <button type="button" onClick={() => onUpdate({ options: [...options, ''] })} className="text-xs font-medium text-primary-600 hover:text-primary-700">
           + Adicionar opção

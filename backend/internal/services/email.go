@@ -113,6 +113,7 @@ func (s *EmailService) syncActiveChannels() {
 		SELECT id, company_id
 		FROM channels
 		WHERE type = 'email' AND is_active = true AND status IN ('connected', 'error')
+		  AND EXISTS (SELECT 1 FROM companies co WHERE co.id = channels.company_id AND co.is_active)
 	`)
 	if err != nil {
 		log.Printf("[EMAIL] failed to list email channels: %v", err)

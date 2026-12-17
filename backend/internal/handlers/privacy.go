@@ -8,6 +8,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"log"
+	"net/mail"
 	"fmt"
 	"net/url"
 	"strings"
@@ -397,6 +398,14 @@ func runRetentionPolicy(ctx context.Context, db *sql.DB, companyID string) error
 			UPDATE campaign_contact_messages sent SET content = NULL
 			FROM campaign_contacts recipient, candidates
 			WHERE sent.campaign_contact_id = recipient.id AND recipient.contact_id = candidates.id
+		), answers AS (
+			-- What the person typed to the bot: name, CPF, e-mail.
+			UPDATE bot_executions execution
+			SET context = COALESCE(execution.context, '{}'::jsonb) - 'variables' - 'last_response' - 'external_result'
+			FROM candidates WHERE execution.contact_id = candidates.id
+		), tickets AS (
+			DELETE FROM glpi_flow_states state USING conversations conversation, candidates
+			WHERE state.conversation_id = conversation.id AND conversation.contact_id = candidates.id
 		)
 		UPDATE contacts c SET
 			name = 'Contato anonimizado',
@@ -428,6 +437,9 @@ func normalizeSuppressionDestination(channel, value string) string {
 			return ""
 		}
 		return phone
+	}
+	if address, err := mail.ParseAddress(value); err != nil || address.Address != value {
+		return ""
 	}
 	return value
 }

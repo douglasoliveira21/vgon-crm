@@ -36,7 +36,6 @@ import {
   Building2,
   Timer,
   MailOpen,
-  Trash2,
   ArrowLeft,
   Loader2,
   Ban,
@@ -1370,14 +1369,19 @@ export default function ConversationsPage() {
     transferToUser(target.id)
   }
 
+  // Changes only these fields of the open chat. While the request was running,
+  // the server may have announced a new status or attendant, or the user may
+  // have opened another chat; writing the old copy back undid that.
+  const patchSelectedConv = (id: string, patch: Partial<Conversation>) =>
+    setSelectedConv((prev) => (prev?.id === id ? { ...prev, ...patch } : prev))
+
   const transferToUser = async (userId: string) => {
     if (!selectedConv) return
     const selectedUser = users.find((u) => u.id === userId)
     try {
       await api.post(`/conversations/${selectedConv.id}/transfer`, { user_id: userId })
       toast.success('Conversa transferida')
-      setSelectedConv({
-        ...selectedConv,
+      patchSelectedConv(selectedConv.id, {
         assigned_to: userId,
         assigned_to_name: selectedUser?.name || 'Atendente selecionado',
         status: 'in_progress',
@@ -1395,11 +1399,7 @@ export default function ConversationsPage() {
     try {
       await api.post(`/conversations/${selectedConv.id}/transfer`, { team_id: teamId })
       toast.success('Conversa transferida para o time')
-      setSelectedConv({
-        ...selectedConv,
-        team_id: teamId,
-        team_name: selectedTeam?.name || 'Time selecionado',
-      })
+      patchSelectedConv(selectedConv.id, { team_id: teamId, team_name: selectedTeam?.name || 'Time selecionado' })
       setShowTransferModal(false)
       fetchConversations()
     } catch (error: any) {
@@ -1462,7 +1462,7 @@ export default function ConversationsPage() {
     try {
       await api.post(`/conversations/${selectedConv.id}/reopen`)
       toast.success('Conversa reaberta')
-      setSelectedConv({ ...selectedConv, status: 'open' })
+      patchSelectedConv(selectedConv.id, { status: 'open' })
       setShowResolvedScreen(false)
       fetchConversations()
     } catch (error: any) {
@@ -1553,7 +1553,7 @@ export default function ConversationsPage() {
     try {
       await api.post(`/conversations/${selectedConv.id}/transfer`, { clear_team: true })
       toast.success('Time desatribuido')
-      setSelectedConv({ ...selectedConv, team_id: undefined, team_name: undefined })
+      patchSelectedConv(selectedConv.id, { team_id: undefined, team_name: undefined })
       fetchConversations()
     } catch {
       toast.error('Erro ao desatribuir time')
@@ -1764,7 +1764,7 @@ export default function ConversationsPage() {
 
   const archiveConversationFromMenu = async (conversation: Conversation) => {
     closeContextMenu()
-    if (!confirm('Excluir este chat da lista? O historico sera mantido.')) return
+    if (!confirm('Encerrar este atendimento? Ele sai da lista de abertos e o histórico é mantido. Se houver mensagem automática de encerramento, o cliente vai recebê-la.')) return
 
     try {
       await api.post(`/conversations/${conversation.id}/close`)
@@ -1774,9 +1774,9 @@ export default function ConversationsPage() {
         setMessages([])
       }
       fetchTabUnreadCounts()
-      toast.success('Chat removido da lista')
+      toast.success('Atendimento encerrado')
     } catch {
-      toast.error('Erro ao remover chat')
+      toast.error('Erro ao encerrar atendimento')
     }
   }
 
@@ -1788,9 +1788,7 @@ export default function ConversationsPage() {
       setConversations((prev) =>
         prev.map((c) => (c.id === conversation.id ? { ...c, unread_count: unreadCount } : c))
       )
-      if (selectedConv?.id === conversation.id) {
-        setSelectedConv({ ...selectedConv, unread_count: unreadCount })
-      }
+      patchSelectedConv(conversation.id, { unread_count: unreadCount })
       fetchTabUnreadCounts()
       toast.success('Chat marcado como nao lido')
     } catch {
@@ -1810,9 +1808,7 @@ export default function ConversationsPage() {
             : c
         )
       )
-      if (selectedConv?.id === conversation.id) {
-        setSelectedConv({ ...selectedConv, assigned_to: userId, assigned_to_name: selectedUser?.name || 'Atendente selecionado', status: 'in_progress' })
-      }
+      patchSelectedConv(conversation.id, { assigned_to: userId, assigned_to_name: selectedUser?.name || 'Atendente selecionado', status: 'in_progress' })
       toast.success('Chat transferido')
     } catch (error: any) {
       toast.error(error.response?.data?.error || 'Erro ao transferir')
@@ -1831,9 +1827,7 @@ export default function ConversationsPage() {
             : c
         )
       )
-      if (selectedConv?.id === conversation.id) {
-        setSelectedConv({ ...selectedConv, team_id: teamId, team_name: selectedTeam?.name || 'Time selecionado' })
-      }
+      patchSelectedConv(conversation.id, { team_id: teamId, team_name: selectedTeam?.name || 'Time selecionado' })
       toast.success('Chat transferido para o time')
     } catch (error: any) {
       toast.error(error.response?.data?.error || 'Erro ao transferir')
@@ -2843,8 +2837,8 @@ export default function ConversationsPage() {
               onClick={() => archiveConversationFromMenu(conversationContextMenu.conversation)}
               className="flex w-full items-center gap-2 px-4 py-2.5 text-left text-sm text-red-600 hover:bg-red-50 dark:hover:bg-red-950/30"
             >
-              <Trash2 size={16} />
-              Excluir chat da lista
+              <CheckCheck size={16} />
+              Encerrar atendimento
             </button>
             <button
               onClick={() => markConversationUnreadFromMenu(conversationContextMenu.conversation)}

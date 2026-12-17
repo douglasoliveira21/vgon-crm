@@ -749,6 +749,9 @@ func findNextNodeByPosition(current BotNode, nodes []BotNode, edges []BotEdge, v
 
 // TriggerBot checks if any bot flow should be triggered for a new message
 func (e *BotEngine) TriggerBot(companyID, conversationID, contactID, channelID, message, instanceName, phone string) {
+	if CompanySuspended(e.db, companyID) {
+		return
+	}
 	if e.conversationHasHumanOwner(companyID, conversationID) {
 		// A contact message means the client is no longer the one we're
 		// waiting on. Without this, a flow already running in the background
@@ -890,6 +893,7 @@ func (e *BotEngine) TriggerClientInactivityFlows() {
 		LEFT JOIN bot_flow_versions published
 		  ON published.flow_id = flow.id AND published.version = flow.published_version
 		WHERE flow.is_active = true
+			AND EXISTS (SELECT 1 FROM companies co WHERE co.id = flow.company_id AND co.is_active)
 			AND COALESCE(published.trigger_type, flow.trigger_type) IN ('client_inactivity', 'trigger_client_inactivity', 'no_response', 'trigger_no_response')
 		ORDER BY COALESCE(published.priority, flow.priority) DESC, flow.created_at ASC
 	`)
@@ -1089,6 +1093,7 @@ func (e *BotEngine) runFlow(payload botFlowJobPayload) {
 		} else {
 			log.Printf("[BOT] Flow %s cannot resume at missing node %s", flowID, startNodeID)
 			e.markExecutionError(execID, startNodeID, fmt.Errorf("resume node not found"))
+			e.addBotExecutionNote(companyID, conversationID, flowChangedNote)
 			return
 		}
 	}
@@ -1289,8 +1294,11 @@ func (e *BotEngine) resumeWaitingExecution(companyID, conversationID, contactID,
 	}
 	waitingNode, ok := nodesByID[waitingNodeID]
 	if !ok {
+		// The flow was edited meanwhile. The message is still the customer's:
+		// it may start the new version instead of getting no answer at all.
 		e.markExecutionError(execID, waitingNodeID, fmt.Errorf("waiting node not found"))
-		return true
+		e.addBotExecutionNote(companyID, executionConversationID, flowChangedNote)
+		return false
 	}
 
 	outgoingBySource := buildOutgoingEdges(edges)
@@ -1303,6 +1311,7 @@ func (e *BotEngine) resumeWaitingExecution(companyID, conversationID, contactID,
 	}
 	log.Printf("[BOT] Waiting node %s response %q selected next node %s", waitingNode.ID, message, nextID)
 	if nextID == "" {
+		e.saveAnswer(execID, waitingNode, message)
 		e.db.Exec(`
 			UPDATE bot_executions
 			SET status = 'completed',
@@ -1344,6 +1353,8 @@ func (e *BotEngine) resumeWaitingExecution(companyID, conversationID, contactID,
 	})
 	return true
 }
+
+const flowChangedNote = "O fluxo do robô foi alterado enquanto o cliente estava nele, e o atendimento automático parou neste ponto. Confira se ele precisa de ajuda."
 
 func (e *BotEngine) markExecutionError(execID, nodeID string, err error) {
 	if execID == "" {
@@ -1481,6 +1492,7 @@ func (e *BotEngine) ResumeAfterExternalNode(companyID, conversationID, contactID
 	externalNode, ok := nodesByID[externalNodeID]
 	if !ok {
 		e.markExecutionError(execID, externalNodeID, fmt.Errorf("external node not found"))
+		e.addBotExecutionNote(companyID, conversationID, flowChangedNote)
 		return
 	}
 	outgoingBySource := buildOutgoingEdges(edges)
@@ -1738,7 +1750,7 @@ func (e *BotEngine) evaluateCondition(node BotNode, companyID, conversationID, c
 			LIMIT 1
 		`, contactID, companyID).Scan(&actual)
 	case "hour":
-		actual = fmt.Sprintf("%02d", businessNow().Hour())
+		actual, expected, operator = hourCondition(businessNow().Hour(), expected, operator)
 	case "custom_variable":
 		actual = e.savedAnswers(conversationID)[variableName(getStringValue(config["variable_name"]))]
 	default:
@@ -1773,9 +1785,19 @@ func safeContactField(field string) string {
 }
 
 func compareCondition(actual, expected, operator string) bool {
-	actual = strings.TrimSpace(strings.ToLower(actual))
-	expected = strings.TrimSpace(strings.ToLower(expected))
+	actual, expected = foldText(actual), foldText(expected)
 	operator = strings.TrimSpace(strings.ToLower(operator))
+
+	if expected == "" {
+		// Every text "contains" nothing: a block without a value was always true.
+		switch operator {
+		case "equals", "equal", "igual", "igual_a", "is", "==",
+			"not_equals", "not_equal", "diferente", "diferente_de", "!=",
+			"is_empty", "vazio", "is_not_empty", "nao_vazio", "não_vazio":
+		default:
+			return oppositeOperator[operator] != ""
+		}
+	}
 
 	switch operator {
 	case "equals", "equal", "igual", "igual_a", "is", "==":
@@ -1801,6 +1823,22 @@ func compareCondition(actual, expected, operator string) bool {
 	default:
 		return strings.Contains(actual, expected)
 	}
+}
+
+// hourCondition compares hours as numbers: "8", "08" and "08:00" are the same,
+// and 18 does not "contain" 8.
+func hourCondition(hour int, expected, operator string) (string, string, string) {
+	digits, _, _ := strings.Cut(strings.TrimSpace(expected), ":")
+	if number, err := strconv.Atoi(strings.TrimRight(strings.ToLower(digits), "h ")); err == nil {
+		expected = strconv.Itoa(number)
+		switch operator {
+		case "contains":
+			operator = "equals"
+		case "not_contains":
+			operator = "not_equals"
+		}
+	}
+	return strconv.Itoa(hour), expected, operator
 }
 
 func compareNumericOrText(actual, expected string, numeric func(float64, float64) bool, text func(string, string) bool) bool {
@@ -2049,15 +2087,20 @@ func (e *BotEngine) saveBotMessage(companyID, conversationID, content, messageTy
 
 	preview := messagePreview(content, messageType)
 	e.db.Exec("UPDATE conversations SET last_message_at = NOW(), last_message_preview = $1, updated_at = NOW() WHERE id = $2", preview, conversationID)
-	// Uploads only open with a signature.
-	if strings.HasPrefix(mediaURL, "/uploads/") && e.evo != nil {
-		mediaURL = SignedMediaPath(msgID, companyID, e.evo.cfg.JWTSecret, time.Now().Add(9*time.Minute))
+	// Uploads only open with a signature, and the team's screen takes every
+	// file from this server. The site chat opens an outside link by itself.
+	teamURL := mediaURL
+	if mediaURL != "" && e.evo != nil {
+		teamURL = SignedMediaPath(msgID, companyID, e.evo.cfg.JWTSecret, time.Now().Add(9*time.Minute))
+		if strings.HasPrefix(mediaURL, "/uploads/") {
+			mediaURL = teamURL
+		}
 	}
 
 	e.wsHub.BroadcastToCompany(companyID, "new_message", map[string]interface{}{
 		"id": msgID, "conversation_id": conversationID,
 		"sender_type": "bot", "content": content, "preview": preview, "message_type": messageType,
-		"media_url": mediaURL, "media_filename": fileName, "sender_name": botName, "metadata": map[string]interface{}{"bot_name": botName},
+		"media_url": teamURL, "media_filename": fileName, "sender_name": botName, "metadata": map[string]interface{}{"bot_name": botName},
 		"status": "sent", "created_at": time.Now(),
 	})
 
@@ -2431,7 +2474,7 @@ func (e *BotEngine) nodeGLPICheckCNPJ(companyID, conversationID, contactID, inst
 func (e *BotEngine) nodeEnd(node BotNode, companyID, conversationID string) error {
 	closeConv, _ := node.Data["close_conversation"].(bool)
 	if closeConv {
-		_, err := e.db.Exec("UPDATE conversations SET status = 'resolved', resolved_at = NOW(), assigned_to = NULL, updated_at = NOW() WHERE id = $1 AND company_id = $2", conversationID, companyID)
+		_, err := e.db.Exec("UPDATE conversations SET resolved_at = CASE WHEN status = 'resolved' THEN COALESCE(resolved_at, NOW()) ELSE NOW() END, status = 'resolved', assigned_to = NULL, updated_at = NOW() WHERE id = $1 AND company_id = $2", conversationID, companyID)
 		if err != nil {
 			return err
 		}

@@ -107,7 +107,7 @@ func main() {
 	go func() {
 		for {
 			safe.Run("purge-tenants", func() {
-				if err := handlers.PurgeExpiredTenants(db); err != nil {
+				if err := handlers.PurgeExpiredTenants(svc); err != nil {
 					log.Printf("Failed to purge expired tenants: %v", err)
 				}
 			})

@@ -362,6 +362,11 @@ func DeleteTenant(svc *services.Container) fiber.Handler {
 	return func(c *fiber.Ctx) error {
 		tenantID := c.Params("id")
 
+		if err := svc.Evolution.DisconnectCompany(tenantID); err != nil {
+			log.Printf("[ADMIN] failed to disconnect WhatsApp of tenant %s: %v", tenantID, err)
+			return c.Status(fiber.StatusBadGateway).JSON(fiber.Map{"error": "Não foi possível desligar o WhatsApp da empresa. Tente novamente."})
+		}
+
 		tx, err := svc.DB.Begin()
 		if err != nil {
 			return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "Failed to start delete transaction"})
@@ -556,19 +561,23 @@ func cleanupTenantReferences(tx *sql.Tx, tenantID string) error {
 }
 
 // PurgeExpiredTenants permanently removes tenants whose recovery window has ended.
-func PurgeExpiredTenants(db *sql.DB) error {
-	rows, err := db.Query("SELECT id FROM companies WHERE COALESCE(is_active, false) = false AND deletion_scheduled_at <= NOW()")
+func PurgeExpiredTenants(svc *services.Container) error {
+	db := svc.DB
+	rows, err := db.Query("SELECT id, deletion_scheduled_at <= NOW() - INTERVAL '3 days' FROM companies WHERE COALESCE(is_active, false) = false AND deletion_scheduled_at <= NOW()")
 	if err != nil {
 		return err
 	}
 	var tenantIDs []string
+	overdue := map[string]bool{}
 	for rows.Next() {
 		var tenantID string
-		if err := rows.Scan(&tenantID); err != nil {
+		var late bool
+		if err := rows.Scan(&tenantID, &late); err != nil {
 			rows.Close()
 			return err
 		}
 		tenantIDs = append(tenantIDs, tenantID)
+		overdue[tenantID] = late
 	}
 	if err := rows.Err(); err != nil {
 		rows.Close()
@@ -579,6 +588,12 @@ func PurgeExpiredTenants(db *sql.DB) error {
 	}
 
 	for _, tenantID := range tenantIDs {
+		if err := svc.Evolution.DisconnectCompany(tenantID); err != nil {
+			log.Printf("[ADMIN] failed to disconnect WhatsApp of tenant %s: %v", tenantID, err)
+			if !overdue[tenantID] {
+				continue // Tried again in the next round.
+			}
+		}
 		tx, err := db.Begin()
 		if err != nil {
 			return err
@@ -764,8 +779,7 @@ func AdminCreateTenantUser(svc *services.Container) fiber.Handler {
 		var roleID string
 		err = svc.DB.QueryRow("SELECT id FROM roles WHERE slug = $1 AND (company_id = $2 OR is_system = true) LIMIT 1", roleSlug, tenantID).Scan(&roleID)
 		if err != nil {
-			// Fallback to any system role
-			svc.DB.QueryRow("SELECT id FROM roles WHERE is_system = true LIMIT 1").Scan(&roleID)
+			return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "Cargo inválido"})
 		}
 
 		userID := uuid.New().String()

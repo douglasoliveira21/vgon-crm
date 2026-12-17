@@ -63,6 +63,81 @@ func numberMenuBranches(branches []BotEdge) map[int]string {
 	return byNumber
 }
 
+// shownNumbers translates the outputs' numbers to the ones the contact sees.
+// Options left blank are not sent and the rest close ranks, so in "Vendas, -,
+// Suporte" the third option is shown as 2.
+func shownNumbers(node BotNode, byNumber map[int]string) map[int]string {
+	config := getNodeConfig(node)
+	list, _ := config["options"].([]interface{})
+	if len(getStringList(config["options"])) == 0 {
+		list, _ = config["buttons"].([]interface{})
+	}
+	blank := func(position int) bool {
+		text, _ := list[position-1].(string)
+		return strings.TrimSpace(text) == ""
+	}
+	shown, result := 0, make(map[int]string, len(byNumber))
+	for position := 1; position <= len(list); position++ {
+		if blank(position) {
+			continue
+		}
+		shown++
+		if target := byNumber[position]; target != "" {
+			result[shown] = target
+		} else if target := byNumber[shown]; target != "" && blank(shown) {
+			result[shown] = target // outputs numbered without counting the blank
+		}
+	}
+	if shown == 0 {
+		return byNumber
+	}
+	for number, target := range byNumber {
+		if number > len(list) { // outputs beyond the listed options
+			result[number] = target
+		}
+	}
+	return result
+}
+
+// FlowProblem tells what keeps a flow from working, or "" when it may be
+// published. A question without text leaves the customer in silence, unless the
+// block right before it already asks.
+func FlowProblem(nodesJSON, edgesJSON []byte) string {
+	nodes, err := parseBotNodes(nodesJSON)
+	if err != nil {
+		return ""
+	}
+	edges, _ := parseBotEdges(edgesJSON)
+	types := map[string]string{}
+	for _, node := range nodes {
+		types[node.ID] = getNodeType(node)
+	}
+	for _, node := range nodes {
+		switch types[node.ID] {
+		case "ask_question", "ask_text", "ask_options":
+		default:
+			continue
+		}
+		if firstString(getNodeConfig(node), "question") != "" || firstString(node.Data, "question") != "" {
+			continue
+		}
+		asked := false
+		for _, edge := range edges {
+			if edge.Target == node.ID {
+				if !strings.HasPrefix(types[edge.Source], "send_") {
+					asked = false
+					break
+				}
+				asked = true
+			}
+		}
+		if !asked {
+			return "Há um bloco de pergunta sem texto. Escreva a pergunta antes de publicar."
+		}
+	}
+	return ""
+}
+
 // chooseNextNodeIDForResponse resolves the contact's answer to the next node.
 // The second result is false when the node branches and the answer matches
 // none of the options, so the caller can ask again instead of guessing.
@@ -81,7 +156,7 @@ func chooseNextNodeIDForResponse(node BotNode, outgoing []BotEdge, response stri
 		return branches[0].Target, true
 	}
 
-	byNumber := numberMenuBranches(branches)
+	byNumber := shownNumbers(node, numberMenuBranches(branches))
 	answer := foldText(normalizeBotInput(response))
 	if number, err := strconv.Atoi(stripSymbolEdges(answer)); err == nil {
 		target, ok := byNumber[number]

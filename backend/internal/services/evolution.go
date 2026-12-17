@@ -558,22 +558,36 @@ func (s *EvolutionService) DisconnectInstance(instanceName string) (err error) {
 	return nil
 }
 
+// DisconnectCompany takes the company's numbers off the Evolution server,
+// before its rows are erased: afterwards nobody would know their names.
+func (s *EvolutionService) DisconnectCompany(companyID string) error {
+	rows, err := s.db.Query("SELECT instance_name FROM whatsapp_instances WHERE company_id = $1 AND COALESCE(instance_name, '') <> ''", companyID)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	var names []string
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			return err
+		}
+		names = append(names, name)
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	for _, name := range names {
+		if err := s.deleteRemoteInstance(name); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // DeleteInstance removes a WhatsApp instance
 func (s *EvolutionService) DeleteInstance(instanceName string) error {
-	httpReq, err := http.NewRequest("DELETE", fmt.Sprintf("%s/instance/delete/%s", s.cfg.EvolutionAPIURL, instanceName), nil)
-	if err != nil {
-		return fmt.Errorf("failed to create request: %w", err)
-	}
-
-	httpReq.Header.Set("apikey", s.cfg.EvolutionAPIKey)
-
-	resp, err := s.client.Do(httpReq)
-	if err != nil {
-		return fmt.Errorf("failed to call Evolution API: %w", err)
-	}
-	defer resp.Body.Close()
-
-	if err := evolutionRemovalError("remover", resp); err != nil {
+	if err := s.deleteRemoteInstance(instanceName); err != nil {
 		return err
 	}
 
@@ -594,6 +608,23 @@ func (s *EvolutionService) DeleteInstance(instanceName string) error {
 		return err
 	}
 	return tx.Commit()
+}
+
+func (s *EvolutionService) deleteRemoteInstance(instanceName string) error {
+	httpReq, err := http.NewRequest("DELETE", fmt.Sprintf("%s/instance/delete/%s", s.cfg.EvolutionAPIURL, instanceName), nil)
+	if err != nil {
+		return fmt.Errorf("failed to create request: %w", err)
+	}
+
+	httpReq.Header.Set("apikey", s.cfg.EvolutionAPIKey)
+
+	resp, err := s.client.Do(httpReq)
+	if err != nil {
+		return fmt.Errorf("failed to call Evolution API: %w", err)
+	}
+	defer resp.Body.Close()
+
+	return evolutionRemovalError("remover", resp)
 }
 
 // evolutionRemovalError accepts the answers that mean the instance is already
@@ -1127,6 +1158,10 @@ func (s *EvolutionService) handleMessageUpsert(instanceName string, event map[st
 	})
 
 	s.markCampaignReply(instance.CompanyID, contactID)
+
+	if CompanySuspended(s.db, instance.CompanyID) {
+		return
+	}
 
 	// Trigger bot if applicable (only for contact messages)
 	if s.glpiFlow != nil {
