@@ -40,7 +40,6 @@ type Client struct {
 // Hub manages WebSocket connections
 type Hub struct {
 	clients    map[string]*Client
-	register   chan *Client
 	unregister chan *Client
 	broadcast  chan *WSMessage
 	rooms      map[string]map[string]*Client // room -> clientID -> client
@@ -58,7 +57,6 @@ func (h *Hub) SetAuthorizer(authorize func(*Client, *WSMessage) bool) {
 func NewHub() *Hub {
 	return &Hub{
 		clients:    make(map[string]*Client),
-		register:   make(chan *Client),
 		unregister: make(chan *Client),
 		broadcast:  make(chan *WSMessage, 256),
 		rooms:      make(map[string]map[string]*Client),
@@ -69,18 +67,6 @@ func NewHub() *Hub {
 func (h *Hub) Run() {
 	for {
 		select {
-		case client := <-h.register:
-			h.mu.Lock()
-			h.clients[client.ID] = client
-			// Auto-join company room
-			companyRoom := "company:" + client.CompanyID
-			if h.rooms[companyRoom] == nil {
-				h.rooms[companyRoom] = make(map[string]*Client)
-			}
-			h.rooms[companyRoom][client.ID] = client
-			h.mu.Unlock()
-			log.Printf("WebSocket client connected: %s (user: %s, company: %s)", client.ID, client.UserID, client.CompanyID)
-
 		case client := <-h.unregister:
 			h.mu.Lock()
 			if _, ok := h.clients[client.ID]; ok {
@@ -105,7 +91,18 @@ func (h *Hub) Run() {
 
 // Register adds a client to the hub
 func (h *Hub) Register(client *Client) {
-	h.register <- client
+	// Done here and not in Run: the caller joins its room right after, and a
+	// client not known yet was silently left out of it.
+	h.mu.Lock()
+	h.clients[client.ID] = client
+	// Auto-join company room
+	companyRoom := "company:" + client.CompanyID
+	if h.rooms[companyRoom] == nil {
+		h.rooms[companyRoom] = make(map[string]*Client)
+	}
+	h.rooms[companyRoom][client.ID] = client
+	h.mu.Unlock()
+	log.Printf("WebSocket client connected: %s (user: %s, company: %s)", client.ID, client.UserID, client.CompanyID)
 }
 
 // Unregister removes a client from the hub

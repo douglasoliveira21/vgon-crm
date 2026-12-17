@@ -92,7 +92,19 @@ func GetTenants(svc *services.Container) fiber.Handler {
 	}
 }
 
-// CreateTenant creates a new company (tenant) with an admin user
+func normalizeEmail(email string) string {
+	return strings.ToLower(strings.TrimSpace(email))
+}
+
+func emailInUse(db *sql.DB, email, exceptUserID string) bool {
+	var exists bool
+	if err := db.QueryRow("SELECT EXISTS(SELECT 1 FROM users WHERE LOWER(TRIM(email)) = $1 AND id::text <> $2)", email, exceptUserID).Scan(&exists); err != nil {
+		log.Printf("[ADMIN] failed to check e-mail: %v", err)
+	}
+	return exists
+}
+
+// CreateTenant creates a company and its first administrator.
 func CreateTenant(svc *services.Container) fiber.Handler {
 	return func(c *fiber.Ctx) error {
 		var req struct {
@@ -110,8 +122,18 @@ func CreateTenant(svc *services.Container) fiber.Handler {
 			return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "Invalid request body"})
 		}
 
+		req.CompanyName = strings.TrimSpace(req.CompanyName)
+		req.AdminEmail = normalizeEmail(req.AdminEmail)
 		if req.CompanyName == "" || req.AdminEmail == "" || req.AdminPass == "" {
-			return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "Company name, admin email and password are required"})
+			return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "Informe o nome da empresa, o e-mail e a senha do administrador"})
+		}
+		if len(req.AdminPass) < 8 {
+			return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "A senha precisa ter pelo menos 8 caracteres"})
+		}
+		// The login looks a person up by e-mail alone: with the same one in two
+		// companies, one of them could never get in.
+		if emailInUse(svc.DB, req.AdminEmail, "") {
+			return c.Status(fiber.StatusConflict).JSON(fiber.Map{"error": "Este e-mail já está em uso por outro usuário"})
 		}
 
 		if req.Plan == "" {
@@ -168,13 +190,13 @@ func CreateTenant(svc *services.Container) fiber.Handler {
 		_, err = svc.DB.Exec(`
 			INSERT INTO users (id, company_id, role_id, name, email, password_hash)
 			VALUES ($1, $2, $3, $4, $5, $6)
-		`, userID, companyID, roleID, req.AdminName, strings.ToLower(req.AdminEmail), string(hashedPassword))
+		`, userID, companyID, roleID, req.AdminName, req.AdminEmail, string(hashedPassword))
 		if err != nil {
 			// Rollback company creation
 			if _, delErr := svc.DB.Exec("DELETE FROM companies WHERE id = $1", companyID); delErr != nil {
 				log.Printf("[ADMIN] failed to rollback company %s after user creation failure: %v", companyID, delErr)
 			}
-			return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "Failed to create admin user: " + err.Error()})
+			return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "Não foi possível criar o administrador da empresa"})
 		}
 
 		return c.Status(fiber.StatusCreated).JSON(fiber.Map{
@@ -699,6 +721,7 @@ func AdminCreateTenantUser(svc *services.Container) fiber.Handler {
 			return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "Invalid request"})
 		}
 
+		req.Name, req.Email = strings.TrimSpace(req.Name), normalizeEmail(req.Email)
 		if req.Name == "" || req.Email == "" || req.Password == "" {
 			return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "Informe nome, e-mail e senha"})
 		}
@@ -715,9 +738,7 @@ func AdminCreateTenantUser(svc *services.Container) fiber.Handler {
 		}
 
 		// Check if email already exists
-		var exists bool
-		svc.DB.QueryRow("SELECT EXISTS(SELECT 1 FROM users WHERE email = $1)", strings.ToLower(req.Email)).Scan(&exists)
-		if exists {
+		if emailInUse(svc.DB, req.Email, "") {
 			return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "Email já está em uso"})
 		}
 
@@ -747,7 +768,7 @@ func AdminCreateTenantUser(svc *services.Container) fiber.Handler {
 		_, err = svc.DB.Exec(`
 			INSERT INTO users (id, company_id, role_id, name, email, password_hash, is_super_admin)
 			VALUES ($1, $2, $3, $4, $5, $6, $7)
-		`, userID, tenantID, roleID, req.Name, strings.ToLower(req.Email), string(hashedPassword), isSuperAdmin)
+		`, userID, tenantID, roleID, req.Name, req.Email, string(hashedPassword), isSuperAdmin)
 		if err != nil {
 			return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "Failed to create user: " + err.Error()})
 		}
@@ -863,9 +884,12 @@ func AdminUpdateUser(svc *services.Container) fiber.Handler {
 			args = append(args, req.Name)
 			argIdx++
 		}
-		if req.Email != "" {
+		if req.Email = normalizeEmail(req.Email); req.Email != "" {
+			if emailInUse(svc.DB, req.Email, userID) {
+				return c.Status(fiber.StatusConflict).JSON(fiber.Map{"error": "Este e-mail já está em uso por outro usuário"})
+			}
 			updates = append(updates, "email = $"+itoa(argIdx))
-			args = append(args, strings.ToLower(req.Email))
+			args = append(args, req.Email)
 			argIdx++
 		}
 		if req.IsActive != nil {
@@ -974,6 +998,11 @@ func AdminDeleteUser(svc *services.Container) fiber.Handler {
 			}
 		}
 
+		released, err := services.ReleaseConversationsOf(tx, userID)
+		if err != nil {
+			log.Printf("[ADMIN] failed to release conversations of user %s: %v", userID, err)
+			return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "Não foi possível devolver as conversas do usuário para a fila"})
+		}
 		if err = cleanupUserReferences(tx, userID); err != nil {
 			log.Printf("[ADMIN] failed to clean references for user %s in company %s: %v", userID, companyID, err)
 			return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{
@@ -998,6 +1027,7 @@ func AdminDeleteUser(svc *services.Container) fiber.Handler {
 		if err = tx.Commit(); err != nil {
 			return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "Failed to commit user deletion"})
 		}
+		svc.Message.AnnounceReleased(released)
 
 		return c.JSON(fiber.Map{"message": "User permanently deleted"})
 	}

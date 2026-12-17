@@ -419,10 +419,11 @@ func getTriggerConfigInt(nodes []BotNode, triggerType, key string, fallback int)
 	return fallback
 }
 
-func triggerMatchesChannel(nodes []BotNode, channelID string) bool {
+func triggerMatchesChannel(nodes []BotNode, channelID string, channelType func() string) bool {
 	configuredChannelID := getTriggerConfigString(nodes, "trigger_inbox_message", "channel_id")
 	if configuredChannelID == "" {
-		return true
+		wanted := getTriggerConfigString(nodes, "trigger_inbox_message", "channel_type")
+		return wanted == "" || wanted == "any" || wanted == channelType()
 	}
 	return channelID != "" && configuredChannelID == channelID
 }
@@ -827,7 +828,9 @@ func (e *BotEngine) TriggerBot(companyID, conversationID, contactID, channelID, 
 			shouldTrigger = !isWithinBusinessHours(startTime, endTime)
 
 		case "trigger_inbox_message":
-			shouldTrigger = triggerMatchesChannel(nodes, channelID)
+			shouldTrigger = triggerMatchesChannel(nodes, channelID, func() string {
+				return e.conversationChannelType(companyID, conversationID)
+			})
 
 		case "trigger_contact_created":
 			shouldTrigger = e.isFirstMessageOfContact(companyID, contactID)
@@ -1927,14 +1930,8 @@ func (e *BotEngine) nodeSendMedia(config map[string]interface{}, companyID, conv
 
 	// For webchat, save directly (no Evolution API)
 	if instanceName == "" || phone == "" {
-		var channelType string
-		e.db.QueryRow(`
-			SELECT COALESCE(ch.type, '')
-			FROM conversations c LEFT JOIN channels ch ON ch.id = c.channel_id
-			WHERE c.id = $1 AND c.company_id = $2
-		`, conversationID, companyID).Scan(&channelType)
-		if channelType == "webchat" {
-			return e.saveBotMessage(companyID, conversationID, e.replaceVariables(caption, companyID, conversationID, phone), mediaType, mediaURL, "")
+		if e.conversationChannelType(companyID, conversationID) == "webchat" {
+			return e.saveBotMessage(companyID, conversationID, e.replaceVariables(caption, companyID, conversationID, phone), mediaType, mediaURL, fileName, "")
 		}
 		return fmt.Errorf("cannot send bot media: instanceName='%s' phone='%s'", instanceName, phone)
 	}
@@ -1943,7 +1940,7 @@ func (e *BotEngine) nodeSendMedia(config map[string]interface{}, companyID, conv
 	if err != nil {
 		return err
 	}
-	return e.saveBotMessage(companyID, conversationID, e.replaceVariables(caption, companyID, conversationID, phone), mediaType, mediaURL, externalID)
+	return e.saveBotMessage(companyID, conversationID, e.replaceVariables(caption, companyID, conversationID, phone), mediaType, mediaURL, fileName, externalID)
 }
 
 func (e *BotEngine) nodeSendAudio(config map[string]interface{}, companyID, conversationID, instanceName, phone string) error {
@@ -1953,14 +1950,8 @@ func (e *BotEngine) nodeSendAudio(config map[string]interface{}, companyID, conv
 	}
 
 	if instanceName == "" || phone == "" {
-		var channelType string
-		e.db.QueryRow(`
-			SELECT COALESCE(ch.type, '')
-			FROM conversations c LEFT JOIN channels ch ON ch.id = c.channel_id
-			WHERE c.id = $1 AND c.company_id = $2
-		`, conversationID, companyID).Scan(&channelType)
-		if channelType == "webchat" {
-			return e.saveBotMessage(companyID, conversationID, "", "audio", audioURL, "")
+		if e.conversationChannelType(companyID, conversationID) == "webchat" {
+			return e.saveBotMessage(companyID, conversationID, "", "audio", audioURL, "", "")
 		}
 		return fmt.Errorf("cannot send bot audio: instanceName='%s' phone='%s'", instanceName, phone)
 	}
@@ -1969,7 +1960,7 @@ func (e *BotEngine) nodeSendAudio(config map[string]interface{}, companyID, conv
 	if err != nil {
 		return err
 	}
-	return e.saveBotMessage(companyID, conversationID, "", "audio", audioURL, externalID)
+	return e.saveBotMessage(companyID, conversationID, "", "audio", audioURL, "", externalID)
 }
 
 func (e *BotEngine) sendBotText(companyID, conversationID, instanceName, phone, message, messageType string) error {
@@ -1980,15 +1971,9 @@ func (e *BotEngine) sendBotText(companyID, conversationID, instanceName, phone, 
 	// For webchat conversations (no phone/instance), just save the message.
 	// The visitor receives it via WebSocket broadcast from saveBotMessage.
 	if instanceName == "" || phone == "" {
-		var channelType string
-		e.db.QueryRow(`
-			SELECT COALESCE(ch.type, '')
-			FROM conversations c LEFT JOIN channels ch ON ch.id = c.channel_id
-			WHERE c.id = $1 AND c.company_id = $2
-		`, conversationID, companyID).Scan(&channelType)
-		if channelType == "webchat" {
+		if e.conversationChannelType(companyID, conversationID) == "webchat" {
 			log.Printf("[BOT] Sending webchat message for conversation %s", conversationID)
-			return e.saveBotMessage(companyID, conversationID, message, messageType, "", "")
+			return e.saveBotMessage(companyID, conversationID, message, messageType, "", "", "")
 		}
 		return fmt.Errorf("cannot send bot text: instanceName='%s' phone='%s'", instanceName, phone)
 	}
@@ -1999,30 +1984,41 @@ func (e *BotEngine) sendBotText(companyID, conversationID, instanceName, phone, 
 	if err != nil {
 		return err
 	}
-	return e.saveBotMessage(companyID, conversationID, message, messageType, "", externalID)
+	return e.saveBotMessage(companyID, conversationID, message, messageType, "", "", externalID)
 }
 
-func (e *BotEngine) saveBotMessage(companyID, conversationID, content, messageType, mediaURL, externalID string) error {
+func (e *BotEngine) conversationChannelType(companyID, conversationID string) string {
+	var channelType string
+	e.db.QueryRow(`
+		SELECT COALESCE(ch.type, '')
+		FROM conversations c LEFT JOIN channels ch ON ch.id = c.channel_id
+		WHERE c.id = $1 AND c.company_id = $2
+	`, conversationID, companyID).Scan(&channelType)
+	return channelType
+}
+
+func (e *BotEngine) saveBotMessage(companyID, conversationID, content, messageType, mediaURL, fileName, externalID string) error {
 	msgID := uuid.New().String()
 	botName := e.botNameForConversation(companyID, conversationID)
 	_, err := e.db.Exec(`
-		INSERT INTO messages (id, conversation_id, company_id, sender_type, content, message_type, media_url, external_id, status, metadata)
-		VALUES ($1, $2, $3, 'bot', NULLIF($4, ''), $5, NULLIF($6, ''), $7, 'sent', jsonb_build_object('bot_name', $8::text))
-	`, msgID, conversationID, companyID, content, messageType, mediaURL, externalID, botName)
+		INSERT INTO messages (id, conversation_id, company_id, sender_type, content, message_type, media_url, external_id, status, metadata, media_filename)
+		VALUES ($1, $2, $3, 'bot', NULLIF($4, ''), $5, NULLIF($6, ''), $7, 'sent', jsonb_build_object('bot_name', $8::text), NULLIF($9, ''))
+	`, msgID, conversationID, companyID, content, messageType, mediaURL, externalID, botName, truncateRunes(fileName, 255))
 	if err != nil {
 		return err
 	}
 
-	preview := content
-	if preview == "" {
-		preview = "[" + messageType + "]"
+	preview := messagePreview(content, messageType)
+	e.db.Exec("UPDATE conversations SET last_message_at = NOW(), last_message_preview = $1, updated_at = NOW() WHERE id = $2", preview, conversationID)
+	// Uploads only open with a signature.
+	if strings.HasPrefix(mediaURL, "/uploads/") && e.evo != nil {
+		mediaURL = SignedMediaPath(msgID, companyID, e.evo.cfg.JWTSecret, time.Now().Add(9*time.Minute))
 	}
-	e.db.Exec("UPDATE conversations SET last_message_at = NOW(), last_message_preview = $1, updated_at = NOW() WHERE id = $2", truncatePreview(preview, 100), conversationID)
 
 	e.wsHub.BroadcastToCompany(companyID, "new_message", map[string]interface{}{
 		"id": msgID, "conversation_id": conversationID,
-		"sender_type": "bot", "content": content, "message_type": messageType,
-		"media_url": mediaURL, "sender_name": botName, "metadata": map[string]interface{}{"bot_name": botName},
+		"sender_type": "bot", "content": content, "preview": preview, "message_type": messageType,
+		"media_url": mediaURL, "media_filename": fileName, "sender_name": botName, "metadata": map[string]interface{}{"bot_name": botName},
 		"status": "sent", "created_at": time.Now(),
 	})
 
@@ -2030,7 +2026,7 @@ func (e *BotEngine) saveBotMessage(companyID, conversationID, content, messageTy
 	e.wsHub.BroadcastToRoom("widget:"+conversationID, "new_message", map[string]interface{}{
 		"id": msgID, "conversation_id": conversationID,
 		"sender_type": "bot", "content": content, "message_type": messageType,
-		"created_at": time.Now(),
+		"media_url": mediaURL, "sender_name": botName, "created_at": time.Now(),
 	})
 	return nil
 }
@@ -2093,15 +2089,9 @@ func (e *BotEngine) nodeAskQuestion(node BotNode, companyID, conversationID, ins
 
 	// For webchat conversations, just save the message (delivered via WebSocket)
 	if instanceName == "" || phone == "" {
-		var channelType string
-		e.db.QueryRow(`
-			SELECT COALESCE(ch.type, '')
-			FROM conversations c LEFT JOIN channels ch ON ch.id = c.channel_id
-			WHERE c.id = $1 AND c.company_id = $2
-		`, conversationID, companyID).Scan(&channelType)
-		if channelType == "webchat" {
+		if e.conversationChannelType(companyID, conversationID) == "webchat" {
 			log.Printf("[BOT] Sending webchat question for conversation %s", conversationID)
-			return e.saveBotMessage(companyID, conversationID, message, "text", "", "")
+			return e.saveBotMessage(companyID, conversationID, message, "text", "", "", "")
 		}
 		return fmt.Errorf("cannot send bot question: instanceName='%s' phone='%s'", instanceName, phone)
 	}
@@ -2116,7 +2106,7 @@ func (e *BotEngine) nodeAskQuestion(node BotNode, companyID, conversationID, ins
 	}
 
 	// Save message
-	return e.saveBotMessage(companyID, conversationID, message, "text", "", externalID)
+	return e.saveBotMessage(companyID, conversationID, message, "text", "", "", externalID)
 }
 
 func (e *BotEngine) nodeAddTag(node BotNode, companyID, contactID string) error {

@@ -66,7 +66,9 @@ export default function CampaignsPage() {
     // starts/stops cleanly without tearing down and recreating a timer.
     refetchInterval: (query) => {
       const data = query.state.data as Campaign[] | undefined
-      return data?.some((campaign) => campaign.status === 'sending') ? 5000 : false
+      if (data?.some((campaign) => campaign.status === 'sending')) return 5000
+      // One that is scheduled starts on its own.
+      return data?.some((campaign) => campaign.status === 'scheduled') ? 30000 : false
     },
   })
 
@@ -222,6 +224,11 @@ export default function CampaignsPage() {
                 {campaign.status === 'sending' && (
                   <button onClick={() => pauseCampaign(campaign.id)} className="btn-secondary text-sm py-2">
                     <Pause size={14} /> Pausar
+                  </button>
+                )}
+                {campaign.status === 'scheduled' && (
+                  <button onClick={() => pauseCampaign(campaign.id)} className="btn-secondary text-sm py-2">
+                    <Pause size={14} /> Cancelar agendamento
                   </button>
                 )}
                 {campaign.status === 'paused' && campaign.approval_status === 'approved' && (

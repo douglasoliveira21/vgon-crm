@@ -26,7 +26,7 @@ const adminNavItems = [
 export default function AdminLayout({ children }: { children: React.ReactNode }) {
   const router = useRouter()
   const pathname = usePathname()
-  const { user, isAuthenticated, isLoading, checkAuth, logout } = useAuthStore()
+  const { user, isAuthenticated, isLoading, isReconnecting, checkAuth, logout } = useAuthStore()
   const [mounted, setMounted] = useState(false)
   const [authRequested, setAuthRequested] = useState(false)
   const [mobileNavOpen, setMobileNavOpen] = useState(false)
@@ -38,14 +38,14 @@ export default function AdminLayout({ children }: { children: React.ReactNode })
   }, [checkAuth])
 
   useEffect(() => {
-    if (mounted && authRequested && !isLoading && !isAuthenticated) {
+    if (mounted && authRequested && !isLoading && !isReconnecting && !isAuthenticated) {
       router.replace('/login')
       return
     }
     if (mounted && user && !user.is_super_admin) {
       router.replace('/dashboard')
     }
-  }, [authRequested, isAuthenticated, isLoading, mounted, user, router])
+  }, [authRequested, isAuthenticated, isLoading, isReconnecting, mounted, user, router])
 
   useEffect(() => {
     setMobileNavOpen(false)

@@ -392,6 +392,11 @@ func runRetentionPolicy(ctx context.Context, db *sql.DB, companyID string) error
 				SELECT 1 FROM data_subject_requests request
 				WHERE request.contact_id = c.id AND request.status IN ('open', 'in_progress')
 			  )
+		), forgotten AS (
+			-- The text a campaign sent carries the person's name.
+			UPDATE campaign_contact_messages sent SET content = NULL
+			FROM campaign_contacts recipient, candidates
+			WHERE sent.campaign_contact_id = recipient.id AND recipient.contact_id = candidates.id
 		)
 		UPDATE contacts c SET
 			name = 'Contato anonimizado',

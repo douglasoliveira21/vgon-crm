@@ -497,32 +497,46 @@ func (s *MessageService) UnassignConversation(conversationID, companyID string) 
 // ReleaseUserConversations returns a deactivated user's open conversations to
 // the queue, so the customers are not left waiting for someone who is gone.
 func (s *MessageService) ReleaseUserConversations(userID string) error {
-	rows, err := s.db.Query(`
+	released, err := ReleaseConversationsOf(s.db, userID)
+	if err != nil {
+		return err
+	}
+	s.AnnounceReleased(released)
+	return nil
+}
+
+// ReleaseConversationsOf unassigns the user's open conversations and returns
+// the id and company of each, to be announced once the change is final.
+func ReleaseConversationsOf(q interface {
+	Query(query string, args ...interface{}) (*sql.Rows, error)
+}, userID string) ([][2]string, error) {
+	rows, err := q.Query(`
 		UPDATE conversations SET assigned_to = NULL, status = 'open', updated_at = NOW()
 		WHERE assigned_to = $1 AND status <> 'resolved'
 		RETURNING id, company_id
 	`, userID)
 	if err != nil {
-		return err
+		return nil, err
 	}
+	defer rows.Close()
 	released := [][2]string{}
 	for rows.Next() {
 		var item [2]string
 		if err := rows.Scan(&item[0], &item[1]); err != nil {
-			rows.Close()
-			return err
+			return nil, err
 		}
 		released = append(released, item)
 	}
-	rows.Close()
-	if err := rows.Err(); err != nil {
-		return err
-	}
+	return released, rows.Err()
+}
+
+// AnnounceReleased shows the conversations as waiting and hands them to
+// somebody else, following the team's rule.
+func (s *MessageService) AnnounceReleased(released [][2]string) {
 	for _, item := range released {
 		s.publishConversationState(item[1], item[0])
 		distributeConversation(s.db, s.wsHub, item[1], item[0])
 	}
-	return nil
 }
 
 // AnnounceSentMessage shows an already stored text message in the list and on
@@ -566,6 +580,9 @@ func (s *MessageService) AssignConversation(conversationID, userID, companyID st
 		return errInactiveTarget
 	}
 
+	if err := refuseSecondOpenConversation(tx, conversationID, companyID); err != nil {
+		return err
+	}
 	_, err = tx.Exec(`
 		UPDATE conversations SET assigned_to = $1, status = 'in_progress', resolved_at = NULL, updated_at = NOW()
 		WHERE id = $2 AND company_id = $3
@@ -603,6 +620,9 @@ func (s *MessageService) TransferConversation(conversationID, companyID string, 
 			return err
 		} else if !sameCompany {
 			return errInactiveTarget
+		}
+		if err := refuseSecondOpenConversation(tx, conversationID, companyID); err != nil {
+			return err
 		}
 
 		result, err := tx.Exec(`
@@ -759,20 +779,8 @@ var ErrOtherConversationOpen = errors.New("Este contato já tem outra conversa a
 
 // ReopenConversation reopens a resolved conversation
 func (s *MessageService) ReopenConversation(conversationID, companyID string) error {
-	var otherOpen bool
-	if err := s.db.QueryRow(`
-		SELECT EXISTS (
-			SELECT 1 FROM conversations old
-			JOIN conversations other ON other.company_id = old.company_id AND other.contact_id = old.contact_id
-				AND other.channel_id IS NOT DISTINCT FROM old.channel_id AND other.id <> old.id
-			LEFT JOIN channels ch ON ch.id = old.channel_id
-			WHERE old.id = $1 AND old.company_id = $2 AND other.status <> 'resolved' AND COALESCE(ch.type, '') <> 'email'
-		)
-	`, conversationID, companyID).Scan(&otherOpen); err != nil {
+	if err := refuseSecondOpenConversation(s.db, conversationID, companyID); err != nil {
 		return err
-	}
-	if otherOpen {
-		return ErrOtherConversationOpen
 	}
 	if _, err := s.db.Exec(`
 		UPDATE conversations SET status = CASE WHEN assigned_to IS NULL THEN 'open' ELSE 'in_progress' END,
@@ -782,6 +790,29 @@ func (s *MessageService) ReopenConversation(conversationID, companyID string) er
 		return err
 	}
 	s.publishConversationState(companyID, conversationID)
+	return nil
+}
+
+// refuseSecondOpenConversation stops a resolved conversation from going back
+// into service while the contact is being served in another one.
+func refuseSecondOpenConversation(q interface {
+	QueryRow(query string, args ...interface{}) *sql.Row
+}, conversationID, companyID string) error {
+	var otherOpen bool
+	if err := q.QueryRow(`
+		SELECT EXISTS (
+			SELECT 1 FROM conversations old
+			JOIN conversations other ON other.company_id = old.company_id AND other.contact_id = old.contact_id
+				AND other.channel_id IS NOT DISTINCT FROM old.channel_id AND other.id <> old.id
+			LEFT JOIN channels ch ON ch.id = old.channel_id
+			WHERE old.id = $1 AND old.company_id = $2 AND old.status = 'resolved' AND other.status <> 'resolved' AND COALESCE(ch.type, '') <> 'email'
+		)
+	`, conversationID, companyID).Scan(&otherOpen); err != nil {
+		return err
+	}
+	if otherOpen {
+		return ErrOtherConversationOpen
+	}
 	return nil
 }
 

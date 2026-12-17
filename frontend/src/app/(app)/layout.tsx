@@ -15,7 +15,7 @@ const supervisorDeniedPaths = ['/inbox', '/channels', '/automations', '/campaign
 export default function AppLayout({ children }: { children: React.ReactNode }) {
   const router = useRouter()
   const pathname = usePathname()
-  const { isAuthenticated, isLoading, checkAuth, user } = useAuthStore()
+  const { isAuthenticated, isLoading, isReconnecting, checkAuth, user } = useAuthStore()
   const { sidebarPinned, sidebarHovered, mobileSidebarOpen, setMobileSidebarOpen, initAppearance } = useAppearanceStore()
   const [mounted, setMounted] = useState(false)
   const [authRequested, setAuthRequested] = useState(false)
@@ -32,10 +32,10 @@ export default function AppLayout({ children }: { children: React.ReactNode }) {
   }, [initAppearance])
 
   useEffect(() => {
-    if (mounted && authRequested && !isLoading && !isAuthenticated && user === null) {
+    if (mounted && authRequested && !isLoading && !isReconnecting && !isAuthenticated && user === null) {
       router.replace('/login')
     }
-  }, [authRequested, isAuthenticated, isLoading, mounted, router, user])
+  }, [authRequested, isAuthenticated, isLoading, isReconnecting, mounted, router, user])
 
   useEffect(() => {
 	if (!mounted || user?.role_slug !== 'agent') return
@@ -58,6 +58,9 @@ export default function AppLayout({ children }: { children: React.ReactNode }) {
     return () => window.removeEventListener('keydown', onShortcut)
   }, [])
 
+	if (mounted && isReconnecting && !isAuthenticated) {
+		return <p role="status" className="flex min-h-screen items-center justify-center p-6 text-center text-gray-500">Sem resposta do servidor. Reconectando automaticamente...</p>
+	}
 	if (!mounted || isLoading || !isAuthenticated || isAgentDeniedPath || isSupervisorDeniedPath) return null
 
   return (

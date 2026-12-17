@@ -159,6 +159,11 @@ export default function AutomationsPage() {
 
   const triggerLabels: Record<string, string> = {
     new_conversation: 'Nova conversa',
+    inbox_message: 'Mensagem na caixa de entrada',
+    client_inactivity: 'Cliente inativo',
+    contact_created: 'Contato criado',
+    campaign_replied: 'Resposta de campanha',
+    conversation_closed: 'Conversa encerrada',
     keyword: 'Palavra-chave',
     off_hours: 'Fora do horário',
     no_response: 'Sem resposta do cliente',
@@ -237,8 +242,8 @@ export default function AutomationsPage() {
                   <div className="flex items-center gap-2 mt-1">
                     <Zap size={12} className="text-yellow-500" />
                     <span className="text-xs text-gray-400 dark:text-gray-500">
-                      Gatilho: {triggerLabels[flow.trigger_type] || flow.trigger_type}
-                      {flow.trigger_value && ` - "${flow.trigger_value}"`}
+                      Gatilho: {triggerLabels[flow.trigger_type.replace(/^trigger_/, '')] || flow.trigger_type}
+                      {flow.trigger_value && !/^[0-9a-f]{8}-/.test(flow.trigger_value) && ` - "${flow.trigger_value}"`}
                     </span>
                   </div>
                   <div className="flex flex-wrap items-center gap-2 mt-2">
@@ -247,7 +252,7 @@ export default function AutomationsPage() {
                     </span>
                     <span className="text-[11px] text-gray-500">
                       Versão {flow.current_version || 1}
-                      {flow.published_version ? ` · publicada ${flow.published_version}` : ' · rascunho'}
+                      {flow.is_active && flow.published_version ? ` · publicada ${flow.published_version}` : ' · rascunho'}
                     </span>
                   </div>
                 </div>

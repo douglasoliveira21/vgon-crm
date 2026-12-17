@@ -207,7 +207,17 @@ func (s *EvolutionService) ShowCampaignMessages(campaignContactID string) {
 }
 
 func (s *EvolutionService) importCampaignMessages(companyID, contactID, conversationID string) {
-	rows, err := s.db.Query(`
+	tx, err := s.db.Begin()
+	if err != nil {
+		log.Printf("[CAMPAIGN] failed to show campaign messages in conversation %s: %v", conversationID, err)
+		return
+	}
+	defer tx.Rollback()
+	// The campaign and the customer's answer can get here at the same time.
+	if _, err := tx.Exec(`SELECT pg_advisory_xact_lock(hashtext('campaign-messages:' || $1))`, conversationID); err != nil {
+		return
+	}
+	rows, err := tx.Query(`
 		INSERT INTO messages (id, conversation_id, company_id, sender_type, content, message_type, media_url, media_filename, external_id, status, metadata, created_at)
 		SELECT uuid_generate_v4(), conv.id, conv.company_id, 'bot', sent.content, sent.message_type, sent.media_url, LEFT(sent.media_filename, 255),
 		       sent.external_id, sent.status, jsonb_build_object('bot_name', 'Campanha', 'campaign_id', c.id::text), sent.created_at
@@ -225,6 +235,7 @@ func (s *EvolutionService) importCampaignMessages(companyID, contactID, conversa
 		return
 	}
 	defer rows.Close()
+	shown := []map[string]interface{}{}
 	for rows.Next() {
 		var id, content, msgType, mediaURL, filename, status string
 		var createdAt time.Time
@@ -234,10 +245,18 @@ func (s *EvolutionService) importCampaignMessages(companyID, contactID, conversa
 		if mediaURL != "" {
 			mediaURL = SignedMediaPath(id, companyID, s.cfg.JWTSecret, time.Now().Add(5*time.Minute))
 		}
-		s.wsHub.BroadcastToCompany(companyID, websocket.EventNewMessage, map[string]interface{}{
+		shown = append(shown, map[string]interface{}{
 			"id": id, "conversation_id": conversationID, "sender_type": "bot", "sender_name": "Campanha",
 			"content": content, "preview": messagePreview(content, msgType), "message_type": msgType,
 			"media_url": mediaURL, "media_filename": filename, "status": status, "created_at": createdAt,
 		})
+	}
+	rows.Close()
+	if err := tx.Commit(); err != nil {
+		log.Printf("[CAMPAIGN] failed to show campaign messages in conversation %s: %v", conversationID, err)
+		return
+	}
+	for _, message := range shown {
+		s.wsHub.BroadcastToCompany(companyID, websocket.EventNewMessage, message)
 	}
 }

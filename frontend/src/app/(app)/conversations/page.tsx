@@ -1328,13 +1328,13 @@ export default function ConversationsPage() {
       const base64Audio = reader.result as string
 
       try {
-        await api.post(`/conversations/${conversationId}/messages/audio`, {
+        const { data: sent } = await api.post(`/conversations/${conversationId}/messages/audio`, {
           audio_base64: base64Audio,
         })
 
         // Show optimistic message
         const optimisticMsg: Message = {
-          id: `temp-audio-${Date.now()}`,
+          id: sent.id,
           conversation_id: conversationId,
           sender_type: 'user',
           sender_id: user?.id,
@@ -1348,7 +1348,7 @@ export default function ConversationsPage() {
         }
         // Only draw the bubble if that conversation is still on screen.
         if (selectedConvRef.current?.id === conversationId) {
-          setMessages((prev) => [...prev, optimisticMsg])
+          setMessages((prev) => (prev.some((m) => m.id === sent.id) ? prev : [...prev, optimisticMsg]))
           scrollToBottom()
         }
         toast.success('Áudio enviado')
@@ -1655,7 +1655,7 @@ export default function ConversationsPage() {
         reader.readAsDataURL(file)
       })
 
-      await api.post(`/conversations/${conversationId}/messages/media`, {
+      const { data: sent } = await api.post(`/conversations/${conversationId}/messages/media`, {
         media_base64: base64File,
         media_type: fileType,
         file_name: file.name,
@@ -1669,7 +1669,7 @@ export default function ConversationsPage() {
 
       if (selectedConvRef.current?.id === conversationId) {
         const optimisticMsg: Message = {
-          id: `temp-file-${Date.now()}`,
+          id: sent.id,
           conversation_id: conversationId,
           sender_type: 'user',
           sender_id: user?.id,
@@ -1682,7 +1682,7 @@ export default function ConversationsPage() {
           is_private: false,
           created_at: new Date().toISOString(),
         }
-        setMessages((prev) => [...prev, optimisticMsg])
+        setMessages((prev) => (prev.some((m) => m.id === sent.id) ? prev : [...prev, optimisticMsg]))
         scrollToBottom()
       }
       toast.success('Arquivo enviado')

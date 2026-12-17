@@ -27,7 +27,11 @@ func customerCompanySaveError(err error) (int, string) {
 		}
 		return fiber.StatusConflict, "Já existe um registro com esses dados"
 	}
-	return fiber.StatusInternalServerError, err.Error()
+	if pqErr, ok := err.(*pq.Error); ok && pqErr.Code == "22001" {
+		return fiber.StatusBadRequest, "Um dos campos está longo demais. No estado, use a sigla (ex.: SP)"
+	}
+	log.Printf("[CUSTOMER_COMPANIES] failed to save company: %v", err)
+	return fiber.StatusInternalServerError, "Não foi possível salvar a empresa"
 }
 
 type customerCompanyPayload struct {
@@ -44,6 +48,9 @@ type customerCompanyPayload struct {
 	ResolutionSLAMinutes      int    `json:"resolution_sla_minutes"`
 	IsActive                  *bool  `json:"is_active"`
 }
+
+// likeLiteral makes % and _ typed in a search match themselves.
+var likeLiteral = strings.NewReplacer(`\`, `\\`, "%", `\%`, "_", `\_`)
 
 func ListCustomerCompanies(svc *services.Container) fiber.Handler {
 	return func(c *fiber.Ctx) error {
@@ -67,10 +74,10 @@ func ListCustomerCompanies(svc *services.Container) fiber.Handler {
 			searchCNPJ := services.CleanCNPJ(search)
 			if searchCNPJ != "" {
 				query += " AND (name ILIKE $2 OR cnpj ILIKE $2 OR trade_name ILIKE $2 OR legal_name ILIKE $2 OR regexp_replace(UPPER(COALESCE(cnpj, '')), '[^0-9A-Z]', '', 'g') LIKE '%' || $3 || '%')"
-				args = append(args, "%"+search+"%", searchCNPJ)
+				args = append(args, "%"+likeLiteral.Replace(search)+"%", searchCNPJ)
 			} else {
 				query += " AND (name ILIKE $2 OR cnpj ILIKE $2 OR trade_name ILIKE $2 OR legal_name ILIKE $2)"
-				args = append(args, "%"+search+"%")
+				args = append(args, "%"+likeLiteral.Replace(search)+"%")
 			}
 		}
 		query += " ORDER BY name"
@@ -107,7 +114,7 @@ func CreateCustomerCompany(svc *services.Container) fiber.Handler {
 			return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "Invalid request"})
 		}
 		if strings.TrimSpace(body.Name) == "" {
-			return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "Name is required"})
+			return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "Informe o nome da empresa"})
 		}
 		if body.InitialResponseSLAMinutes <= 0 {
 			body.InitialResponseSLAMinutes = 30
@@ -127,7 +134,7 @@ func CreateCustomerCompany(svc *services.Container) fiber.Handler {
 			 initial_response_sla_minutes, resolution_sla_minutes, is_active)
 			VALUES ($1,$2,$3,NULLIF($4,''),$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)
 		`, id, companyID, strings.TrimSpace(body.Name), services.FormatCNPJ(body.CNPJ), body.TradeName, body.LegalName,
-			body.Email, body.Phone, body.City, strings.ToUpper(body.State), body.Address,
+			body.Email, body.Phone, body.City, strings.ToUpper(strings.TrimSpace(body.State)), body.Address,
 			body.InitialResponseSLAMinutes, body.ResolutionSLAMinutes, isActive)
 		if err != nil {
 			status, msg := customerCompanySaveError(err)
@@ -146,7 +153,7 @@ func UpdateCustomerCompany(svc *services.Container) fiber.Handler {
 			return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "Invalid request"})
 		}
 		if strings.TrimSpace(body.Name) == "" {
-			return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "Name is required"})
+			return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "Informe o nome da empresa"})
 		}
 		if body.InitialResponseSLAMinutes <= 0 {
 			body.InitialResponseSLAMinutes = 30
@@ -159,18 +166,21 @@ func UpdateCustomerCompany(svc *services.Container) fiber.Handler {
 			isActive = *body.IsActive
 		}
 
-		_, err := svc.DB.Exec(`
+		result, err := svc.DB.Exec(`
 			UPDATE customer_companies SET
 				name=$1, cnpj=NULLIF($2,''), trade_name=$3, legal_name=$4, email=$5, phone=$6,
 				city=$7, state=$8, address=$9, initial_response_sla_minutes=$10,
 				resolution_sla_minutes=$11, is_active=$12, updated_at=NOW()
 			WHERE id=$13 AND company_id=$14
 		`, strings.TrimSpace(body.Name), services.FormatCNPJ(body.CNPJ), body.TradeName, body.LegalName, body.Email, body.Phone,
-			body.City, strings.ToUpper(body.State), body.Address, body.InitialResponseSLAMinutes,
+			body.City, strings.ToUpper(strings.TrimSpace(body.State)), body.Address, body.InitialResponseSLAMinutes,
 			body.ResolutionSLAMinutes, isActive, id, companyID)
 		if err != nil {
 			status, msg := customerCompanySaveError(err)
 			return c.Status(status).JSON(fiber.Map{"error": msg})
+		}
+		if rowsAffected(result) == 0 {
+			return c.Status(fiber.StatusNotFound).JSON(fiber.Map{"error": "Empresa não encontrada"})
 		}
 		refreshOpenConversationSLA(svc.DB, companyID, id)
 		return c.JSON(fiber.Map{"message": "Company updated"})

@@ -3,7 +3,7 @@
 import { useEffect, useState, useCallback, useMemo, useRef, type DragEvent, type MouseEvent } from 'react'
 import { useParams, useRouter } from 'next/navigation'
 import api from '@/lib/api'
-import { useQuery } from '@tanstack/react-query'
+import { useQuery, useQueryClient } from '@tanstack/react-query'
 import toast from 'react-hot-toast'
 import ReactFlow, {
   Node,
@@ -238,9 +238,17 @@ function numberMenuEdges(edges: Edge[], nodes: Node[]): Edge[] {
   return labels.size ? edges.map((e) => (labels.has(e.id) ? { ...e, label: labels.get(e.id) } : e)) : edges
 }
 
+// The first branch not drawn yet: counting the outputs gave a redrawn ENTÃO the
+// name of the SENÃO that was still there.
+function freeBranchLabel(edges: Edge[], source: string | null, branches: string[]) {
+  const used = edges.filter((e) => e.source === source).map((e) => e.label)
+  return branches.find((branch) => !used.includes(branch))
+}
+
 export default function FlowEditorPage() {
   const params = useParams()
   const router = useRouter()
+  const queryClient = useQueryClient()
   const flowId = params.id as string
   const isNew = flowId === 'new'
 
@@ -283,6 +291,10 @@ export default function FlowEditorPage() {
       return response.data
     },
     enabled: !isNew,
+    // Always the saved flow: a copy kept from the last visit would be edited
+    // and saved over the newer one. And no reload on top of unsaved changes.
+    gcTime: 0,
+    staleTime: Infinity,
   })
 
   useEffect(() => {
@@ -354,11 +366,9 @@ export default function FlowEditorPage() {
       // (which routes by matching these labels against found/not_found tokens).
       let label: string | undefined
       if (isCondition) {
-        const existing = eds.filter((e) => e.source === connection.source).length
-        label = existing === 0 ? 'ENTÃO' : existing === 1 ? 'SENÃO' : undefined
+        label = freeBranchLabel(eds, connection.source, ['ENTÃO', 'SENÃO'])
       } else if (isCnpjCheck) {
-        const existing = eds.filter((e) => e.source === connection.source).length
-        label = existing === 0 ? 'Encontrado' : existing === 1 ? 'Não encontrado' : undefined
+        label = freeBranchLabel(eds, connection.source, ['Encontrado', 'Não encontrado'])
       }
       const edge: Edge = {
         ...connection,
@@ -477,6 +487,11 @@ export default function FlowEditorPage() {
       toast.error('Nome é obrigatório')
       return
     }
+    // Saving before the flow is on screen would replace it with an empty one.
+    if (!isNew && !flowData) {
+      toast.error('A automação ainda não carregou. Recarregue a página')
+      return
+    }
     setSaving(true)
     try {
       const triggerNode = nodes.find(n => n.data?.nodeType?.startsWith('trigger'))
@@ -513,8 +528,9 @@ export default function FlowEditorPage() {
           toast.error(publishError?.response?.data?.error || 'Rascunho salvo, mas não foi possível publicar')
         }
       } else {
-        toast.success('Rascunho salvo! Ative a automação para publicar as mudanças.')
+        toast.success(flowData?.is_active ? 'Automação salva e desativada' : 'Rascunho salvo! Ative a automação para publicar as mudanças.')
       }
+      queryClient.removeQueries({ queryKey: ['bot-flow', flowId] })
       router.push('/automations')
     } catch {
       toast.error('Erro ao salvar')

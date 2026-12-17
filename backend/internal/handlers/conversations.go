@@ -342,7 +342,9 @@ func AssignConversation(svc *services.Container) fiber.Handler {
 			body.UserID = c.Locals("user_id").(string)
 		}
 
-		if err := svc.Message.AssignConversation(conversationID, body.UserID, companyID); err != nil {
+		if err := svc.Message.AssignConversation(conversationID, body.UserID, companyID); errors.Is(err, services.ErrOtherConversationOpen) {
+			return reopenError(c, err)
+		} else if err != nil {
 			return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": err.Error()})
 		}
 
@@ -377,7 +379,9 @@ func TransferConversation(svc *services.Container) fiber.Handler {
 			return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "Invalid request"})
 		}
 
-		if err := svc.Message.TransferConversation(conversationID, companyID, body.UserID, body.TeamID, body.ClearTeam); err != nil {
+		if err := svc.Message.TransferConversation(conversationID, companyID, body.UserID, body.TeamID, body.ClearTeam); errors.Is(err, services.ErrOtherConversationOpen) {
+			return reopenError(c, err)
+		} else if err != nil {
 			return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": err.Error()})
 		}
 
@@ -759,6 +763,18 @@ func conversationChannelType(db *sql.DB, conversationID, companyID string) strin
 // widgetMediaLinkTTL stays under the 10 minutes MediaProxy accepts.
 const widgetMediaLinkTTL = 9 * time.Minute
 
+// announceMedia shows an attendant's file on the screens of the team.
+func announceMedia(svc *services.Container, conversationID, companyID, userID, msgID, content, preview, mediaType, fileName string) {
+	var agentName string
+	_ = svc.DB.QueryRow("SELECT COALESCE(name, '') FROM users WHERE id = $1", userID).Scan(&agentName)
+	svc.WSHub.BroadcastToCompany(companyID, "new_message", map[string]interface{}{
+		"id": msgID, "conversation_id": conversationID, "sender_type": "user", "sender_id": userID, "sender_name": agentName,
+		"content": content, "preview": preview, "message_type": mediaType, "media_filename": fileName,
+		"media_url": signedMediaPath(msgID, companyID, svc.Config.JWTSecret, time.Now().Add(widgetMediaLinkTTL)),
+		"status":    "sent", "created_at": time.Now(),
+	})
+}
+
 // pushMediaToWidget delivers an attendant's file to the website visitor.
 func pushMediaToWidget(svc *services.Container, conversationID, companyID, userID, msgID, content, mediaType string) {
 	var agentName, agentAvatar string
@@ -867,6 +883,10 @@ func SendMediaMessage(svc *services.Container) fiber.Handler {
 		if content == "" {
 			content = body.FileName
 		}
+		preview := "📎 " + content
+		if strings.TrimSpace(content) == "" {
+			preview = "📎 Arquivo"
+		}
 		mediaURL := "/uploads/" + savedFileName
 
 		if _, err := svc.DB.Exec(`
@@ -878,7 +898,7 @@ func SendMediaMessage(svc *services.Container) fiber.Handler {
 		}
 
 		if _, err := svc.DB.Exec(`UPDATE conversations SET last_message_at = NOW(), last_message_preview = $1, updated_at = NOW() WHERE id = $2`,
-			"📎 "+body.FileName, conversationID); err != nil {
+			preview, conversationID); err != nil {
 			log.Printf("[CONVERSATIONS] failed to update conversation %s preview: %v", conversationID, err)
 		}
 		if err := svc.Message.AutoAssignIfUnassigned(conversationID, userID, companyID); err != nil {
@@ -889,6 +909,7 @@ func SendMediaMessage(svc *services.Container) fiber.Handler {
 			return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": sendErr.Error()})
 		}
 		svc.Message.MarkFirstResponse(conversationID, companyID)
+		announceMedia(svc, conversationID, companyID, userID, msgID, content, preview, body.MediaType, body.FileName)
 		if webchat {
 			pushMediaToWidget(svc, conversationID, companyID, userID, msgID, content, body.MediaType)
 		}
@@ -1007,6 +1028,7 @@ func SendAudioMessage(svc *services.Container) fiber.Handler {
 			return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": sendErr.Error()})
 		}
 		svc.Message.MarkFirstResponse(conversationID, companyID)
+		announceMedia(svc, conversationID, companyID, userID, msgID, "🎵 Áudio", "🎵 Áudio", "audio", "")
 		if webchat {
 			pushMediaToWidget(svc, conversationID, companyID, userID, msgID, "🎵 Áudio", "audio")
 		}
@@ -1042,6 +1064,16 @@ func DeleteMessage(svc *services.Container) fiber.Handler {
 			return c.Status(fiber.StatusForbidden).JSON(fiber.Map{"error": "Você só pode apagar suas próprias mensagens"})
 		}
 
+		// The customer's next message brings in what campaigns sent; without
+		// its content there, this one does not come back.
+		if _, err := svc.DB.Exec(`
+			UPDATE campaign_contact_messages sent SET content = NULL, media_url = NULL, media_filename = NULL
+			FROM messages m
+			WHERE m.id = $1 AND m.company_id = $2 AND m.metadata ->> 'campaign_id' IS NOT NULL AND sent.external_id = m.external_id
+		`, msgID, companyID); err != nil {
+			log.Printf("[CONVERSATIONS] failed to forget campaign message %s: %v", msgID, err)
+			return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "Não foi possível apagar a mensagem"})
+		}
 		if _, err := svc.DB.Exec("DELETE FROM messages WHERE id = $1 AND conversation_id = $2 AND company_id = $3", msgID, conversationID, companyID); err != nil {
 			log.Printf("[CONVERSATIONS] failed to delete message %s: %v", msgID, err)
 			return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "Não foi possível apagar a mensagem"})

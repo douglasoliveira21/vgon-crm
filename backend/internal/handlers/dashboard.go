@@ -56,8 +56,8 @@ func GetDashboard(svc *services.Container) fiber.Handler {
 		queryFloat(svc.DB, operations, "average_wait_seconds", "SELECT COALESCE(AVG(EXTRACT(EPOCH FROM (COALESCE(first_response_at, NOW()) - created_at))), 0) FROM conversations WHERE "+filterWhere+" AND status IN ('open', 'pending', 'in_progress')", filterArgs...)
 		queryFloat(svc.DB, operations, "first_response_seconds", "SELECT COALESCE(AVG(EXTRACT(EPOCH FROM (first_response_at - created_at))), 0) FROM conversations WHERE "+filterWhere+" AND first_response_at IS NOT NULL", filterArgs...)
 		queryFloat(svc.DB, operations, "average_handle_seconds", "SELECT COALESCE(AVG(EXTRACT(EPOCH FROM (resolved_at - created_at))), 0) FROM conversations WHERE "+filterWhere+" AND resolved_at IS NOT NULL", filterArgs...)
-		queryFloat(svc.DB, operations, "abandonment_rate", "SELECT COALESCE(100.0 * SUM(CASE WHEN first_response_at IS NULL AND status = 'resolved' THEN 1 ELSE 0 END) / NULLIF(COUNT(*), 0), 0) FROM conversations WHERE "+filterWhere, filterArgs...)
-		queryFloat(svc.DB, operations, "first_contact_resolution_rate", "SELECT COALESCE(100.0 * SUM(CASE WHEN status = 'resolved' THEN 1 ELSE 0 END) / NULLIF(COUNT(*), 0), 0) FROM conversations WHERE "+filterWhere, filterArgs...)
+		queryFloat(svc.DB, operations, "abandonment_rate", "SELECT COALESCE(100.0 * SUM(CASE WHEN first_response_at IS NULL AND status = 'resolved' AND resolved_at IS NOT NULL THEN 1 ELSE 0 END) / NULLIF(COUNT(*), 0), 0) FROM conversations WHERE "+filterWhere, filterArgs...)
+		queryFloat(svc.DB, operations, "first_contact_resolution_rate", "SELECT COALESCE(100.0 * SUM(CASE WHEN status = 'resolved' AND resolved_at IS NOT NULL THEN 1 ELSE 0 END) / NULLIF(COUNT(*), 0), 0) FROM conversations WHERE "+filterWhere, filterArgs...)
 		queryInt(svc.DB, operations, "transfers", "SELECT COUNT(*) FROM audit_logs WHERE company_id = $1 AND action ILIKE '%transfer%' AND created_at >= "+periodSQL(period), companyID)
 		operations["comparison"] = fetchDashboardComparison(svc.DB, companyID, teamID, channelID, period)
 		agents := fetchAgentDashboard(svc.DB, companyID)
@@ -223,8 +223,8 @@ func fetchPersonalDashboard(db *sql.DB, companyID, userID, channelID, period str
 	queryFloat(db, operations, "average_wait_seconds", "SELECT COALESCE(AVG(EXTRACT(EPOCH FROM (COALESCE(first_response_at, NOW()) - created_at))), 0) FROM conversations WHERE "+periodWhere, args...)
 	queryFloat(db, operations, "first_response_seconds", "SELECT COALESCE(AVG(EXTRACT(EPOCH FROM (first_response_at - created_at))), 0) FROM conversations WHERE "+periodWhere+" AND first_response_at IS NOT NULL", args...)
 	queryFloat(db, operations, "average_handle_seconds", "SELECT COALESCE(AVG(EXTRACT(EPOCH FROM (resolved_at - created_at))), 0) FROM conversations WHERE "+periodWhere+" AND resolved_at IS NOT NULL", args...)
-	queryFloat(db, operations, "abandonment_rate", "SELECT COALESCE(100.0 * SUM(CASE WHEN first_response_at IS NULL AND status = 'resolved' THEN 1 ELSE 0 END) / NULLIF(COUNT(*), 0), 0) FROM conversations WHERE "+periodWhere, args...)
-	queryFloat(db, operations, "first_contact_resolution_rate", "SELECT COALESCE(100.0 * SUM(CASE WHEN status = 'resolved' THEN 1 ELSE 0 END) / NULLIF(COUNT(*), 0), 0) FROM conversations WHERE "+periodWhere, args...)
+	queryFloat(db, operations, "abandonment_rate", "SELECT COALESCE(100.0 * SUM(CASE WHEN first_response_at IS NULL AND status = 'resolved' AND resolved_at IS NOT NULL THEN 1 ELSE 0 END) / NULLIF(COUNT(*), 0), 0) FROM conversations WHERE "+periodWhere, args...)
+	queryFloat(db, operations, "first_contact_resolution_rate", "SELECT COALESCE(100.0 * SUM(CASE WHEN status = 'resolved' AND resolved_at IS NOT NULL THEN 1 ELSE 0 END) / NULLIF(COUNT(*), 0), 0) FROM conversations WHERE "+periodWhere, args...)
 	queryInt(db, operations, "transfers", "SELECT COUNT(*) FROM audit_logs WHERE company_id = $1 AND user_id = $2 AND action ILIKE '%transfer%' AND created_at >= "+periodSQL(period), companyID, userID)
 
 	byChannel := []fiber.Map{}
@@ -602,10 +602,10 @@ func fetchDashboardFilters(db *sql.DB, companyID string) fiber.Map {
 func fetchDashboardAnnouncements(db *sql.DB, companyID, userID string) []models.InternalAnnouncement {
 	rows, _ := db.Query(`
 		SELECT ia.id, ia.title, ia.content, ia.priority, ia.is_pinned, ia.published_at,
-			   u.name as author_name,
+			   COALESCE(u.name, '') as author_name,
 			   EXISTS(SELECT 1 FROM announcement_reads ar WHERE ar.announcement_id = ia.id AND ar.user_id = $2) as is_read
 		FROM internal_announcements ia
-		JOIN users u ON ia.author_id = u.id
+		LEFT JOIN users u ON ia.author_id = u.id
 		WHERE ia.company_id = $1 AND (ia.expires_at IS NULL OR ia.expires_at > NOW())
 		ORDER BY ia.is_pinned DESC, ia.published_at DESC
 		LIMIT 10

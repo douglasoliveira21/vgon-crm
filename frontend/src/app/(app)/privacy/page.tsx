@@ -97,6 +97,7 @@ export default function PrivacyPage() {
         is_active: retentionActive,
       })
       toast.success('Política de retenção atualizada')
+      await loadData()
     } catch (error: any) {
       toast.error(error.response?.data?.error || 'Erro ao salvar retenção')
     }

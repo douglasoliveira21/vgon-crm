@@ -22,6 +22,7 @@ interface AuthState {
   user: User | null
   isAuthenticated: boolean
   isLoading: boolean
+  isReconnecting: boolean
   login: (email: string, password: string, totpCode?: string, captchaToken?: string) => Promise<void>
   register: (companyName: string, name: string, email: string, password: string) => Promise<void>
   updateUser: (user: User) => void
@@ -36,10 +37,11 @@ interface AuthState {
 let checkAuthPromise: Promise<void> | null = null
 let lastCheckAuthAt = 0
 
-export const useAuthStore = create<AuthState>((set) => ({
+export const useAuthStore = create<AuthState>((set, get) => ({
   user: null,
   isAuthenticated: false,
   isLoading: false,
+  isReconnecting: false,
 
   login: async (email: string, password: string, totpCode?: string, captchaToken?: string) => {
     set({ isLoading: true })
@@ -116,8 +118,20 @@ export const useAuthStore = create<AuthState>((set) => ({
     set({ isLoading: true })
     checkAuthPromise = api.get('/me').then((response) => {
       wsService.connect()
-      set({ user: response.data, isAuthenticated: true, isLoading: false })
-    }).catch(() => {
+      set({ user: response.data, isAuthenticated: true, isLoading: false, isReconnecting: false })
+    }).catch((error: any) => {
+      const status = error.response?.status
+      if (!status || status === 429 || status >= 500) {
+        // The server is busy or restarting, which says nothing about the
+        // session: sending the person to the login lost what they were doing.
+        set({ isLoading: false, isReconnecting: true })
+        setTimeout(() => {
+          lastCheckAuthAt = 0
+          get().checkAuth()
+        }, 4000)
+        return
+      }
+      set({ isReconnecting: false })
       set({ user: null, isAuthenticated: false, isLoading: false })
     }).finally(() => {
       checkAuthPromise = null

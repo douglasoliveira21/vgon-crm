@@ -10,6 +10,7 @@ class WebSocketService {
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null
   private reconnectPausedUntil = 0
   private listeningOnline = false
+  private openConversation = ''
 
   connect() {
     if (Date.now() < this.reconnectPausedUntil) {
@@ -48,6 +49,8 @@ class WebSocketService {
     this.ws.onopen = () => {
       console.log('WebSocket connected')
       this.reconnectAttempts = 0
+      // The server forgets the conversation on screen when the line drops.
+      if (this.openConversation) this.joinConversation(this.openConversation)
     }
 
     this.ws.onmessage = (event) => {
@@ -121,10 +124,12 @@ class WebSocketService {
   }
 
   joinConversation(conversationId: string) {
+    this.openConversation = conversationId
     this.send('join_conversation', { conversation_id: conversationId })
   }
 
   leaveConversation(conversationId: string) {
+    if (this.openConversation === conversationId) this.openConversation = ''
     this.send('leave_conversation', { conversation_id: conversationId })
   }
 

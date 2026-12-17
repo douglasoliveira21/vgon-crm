@@ -73,7 +73,7 @@ func (s *AuthService) Login(req *LoginRequest) (*AuthResponse, error) {
 		LEFT JOIN roles r ON u.role_id = r.id
 		JOIN companies co ON co.id = u.company_id AND co.is_active = true
 		WHERE u.email = $1 AND u.is_active = true
-	`, strings.ToLower(req.Email)).Scan(
+	`, strings.ToLower(strings.TrimSpace(req.Email))).Scan(
 		&user.ID, &user.CompanyID, &user.Name, &user.Email, &user.PasswordHash,
 		&user.AvatarURL, &user.IsActive, &user.IsOnline, &user.AvailabilityStatus,
 		&user.IsSuperAdmin, &roleSlug, &user.RoleName,
@@ -134,7 +134,7 @@ func (s *AuthService) Login(req *LoginRequest) (*AuthResponse, error) {
 func (s *AuthService) Register(req *RegisterRequest) (*AuthResponse, error) {
 	// Check if email already exists
 	var exists bool
-	err := s.db.QueryRow("SELECT EXISTS(SELECT 1 FROM users WHERE email = $1)", strings.ToLower(req.Email)).Scan(&exists)
+	err := s.db.QueryRow("SELECT EXISTS(SELECT 1 FROM users WHERE email = $1)", strings.ToLower(strings.TrimSpace(req.Email))).Scan(&exists)
 	if err != nil {
 		return nil, fmt.Errorf("database error: %w", err)
 	}
@@ -171,7 +171,7 @@ func (s *AuthService) Register(req *RegisterRequest) (*AuthResponse, error) {
 	_, err = s.db.Exec(`
 		INSERT INTO users (id, company_id, role_id, name, email, password_hash)
 		VALUES ($1, $2, $3, $4, $5, $6)
-	`, userID, companyID, roleID, req.Name, strings.ToLower(req.Email), string(hashedPassword))
+	`, userID, companyID, roleID, req.Name, strings.ToLower(strings.TrimSpace(req.Email)), string(hashedPassword))
 	if err != nil {
 		return nil, fmt.Errorf("failed to create user: %w", err)
 	}
@@ -195,7 +195,7 @@ func (s *AuthService) Register(req *RegisterRequest) (*AuthResponse, error) {
 		ID:        userID,
 		CompanyID: companyID,
 		Name:      req.Name,
-		Email:     strings.ToLower(req.Email),
+		Email:     strings.ToLower(strings.TrimSpace(req.Email)),
 		IsActive:  true,
 		RoleSlug:  "admin",
 		RoleName:  "Administrador",

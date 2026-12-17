@@ -89,7 +89,7 @@ function CompanySettings() {
   const [document, setDocument] = useState('')
   const [saving, setSaving] = useState(false)
 
-  const { data: company, isError } = useQuery({
+  const { data: company, isError, refetch } = useQuery({
     queryKey: ['company-settings'],
     queryFn: async () => (await api.get('/settings/company')).data as { name: string; document: string },
   })
@@ -106,6 +106,7 @@ function CompanySettings() {
     try {
       await api.put('/settings/company', { name: name.trim(), document: document.trim() })
       toast.success('Dados da empresa salvos')
+      await refetch()
     } catch (error: any) {
       toast.error(error.response?.data?.error || 'Erro ao salvar os dados da empresa')
     } finally {

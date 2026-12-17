@@ -21,16 +21,19 @@ func GetPlatformHealth(svc *services.Container) fiber.Handler {
 	return func(c *fiber.Ctx) error {
 		rows, err := svc.DB.Query(`
 			SELECT co.id, co.name, co.is_active, co.deletion_scheduled_at,
-			       COUNT(DISTINCT u.id) FILTER (WHERE u.is_online) AS online_users,
-			       COUNT(DISTINCT wi.id) AS whatsapp_total,
-			       COUNT(DISTINCT wi.id) FILTER (WHERE wi.status = 'connected') AS whatsapp_connected,
-			       COUNT(DISTINCT wi.id) FILTER (WHERE wi.status IN ('error', 'disconnected')) AS whatsapp_issues,
-			       MAX(GREATEST(COALESCE(cv.last_message_at, cv.created_at), COALESCE(wi.updated_at, wi.created_at))) AS last_activity
+			       (SELECT COUNT(*) FROM users u WHERE u.company_id = co.id AND u.is_active AND u.is_online) AS online_users,
+			       wa.total, wa.connected, wa.issues AS whatsapp_issues,
+			       GREATEST(wa.last_activity, (SELECT MAX(COALESCE(cv.last_message_at, cv.created_at)) FROM conversations cv WHERE cv.company_id = co.id)) AS last_activity
 			FROM companies co
-			LEFT JOIN users u ON u.company_id = co.id AND u.is_active
-			LEFT JOIN whatsapp_instances wi ON wi.company_id = co.id
-			LEFT JOIN conversations cv ON cv.company_id = co.id
-			GROUP BY co.id, co.name, co.is_active, co.deletion_scheduled_at
+			-- Each table counted on its own: joined together, every user was
+			-- repeated for every conversation and instance.
+			CROSS JOIN LATERAL (
+				SELECT COUNT(*) AS total,
+				       COUNT(*) FILTER (WHERE wi.status = 'connected') AS connected,
+				       COUNT(*) FILTER (WHERE wi.status IN ('error', 'disconnected')) AS issues,
+				       MAX(COALESCE(wi.updated_at, wi.created_at)) AS last_activity
+				FROM whatsapp_instances wi WHERE wi.company_id = co.id
+			) wa
 			ORDER BY whatsapp_issues DESC, co.name
 		`)
 		if err != nil {

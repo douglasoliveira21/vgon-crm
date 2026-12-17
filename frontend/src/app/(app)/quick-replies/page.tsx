@@ -76,8 +76,8 @@ export default function QuickRepliesPage() {
       }
       setShowModal(false)
       await fetchReplies()
-    } catch {
-      toast.error('Erro ao salvar resposta rápida')
+    } catch (error: any) {
+      toast.error(error.response?.data?.error || 'Erro ao salvar resposta rápida')
     }
   }
 

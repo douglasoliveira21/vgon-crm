@@ -491,10 +491,14 @@ func UpdateFunnel(svc *services.Container) fiber.Handler {
 			return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "Informe o nome do funil"})
 		}
 
-		if _, err := svc.DB.Exec("UPDATE funnels SET name = $1, description = $2, updated_at = NOW() WHERE id = $3 AND company_id = $4",
-			body.Name, body.Description, funnelID, companyID); err != nil {
+		result, err := svc.DB.Exec("UPDATE funnels SET name = $1, description = $2, updated_at = NOW() WHERE id = $3 AND company_id = $4",
+			strings.TrimSpace(body.Name), body.Description, funnelID, companyID)
+		if err != nil {
 			log.Printf("[FUNNELS] failed to update funnel %s: %v", funnelID, err)
-			return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "Failed to update funnel"})
+			return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "Não foi possível salvar o funil"})
+		}
+		if rowsAffected(result) == 0 {
+			return c.Status(fiber.StatusNotFound).JSON(fiber.Map{"error": "Funil não encontrado"})
 		}
 
 		return c.JSON(fiber.Map{"message": "Funnel updated"})
@@ -991,8 +995,10 @@ func UpdateBotFlow(svc *services.Container) fiber.Handler {
 			TriggerValue *looseText      `json:"trigger_value"`
 			Priority     int             `json:"priority"`
 			StopOnMatch  *bool           `json:"stop_on_match"`
-			Nodes        json.RawMessage `json:"nodes"`
-			Edges        json.RawMessage `json:"edges"`
+			// false turns the flow off; turning it on takes a publish.
+			IsActive *bool           `json:"is_active"`
+			Nodes    json.RawMessage `json:"nodes"`
+			Edges    json.RawMessage `json:"edges"`
 		}
 		if err := c.BodyParser(&body); err != nil {
 			return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "Invalid request"})
@@ -1006,13 +1012,14 @@ func UpdateBotFlow(svc *services.Container) fiber.Handler {
 			name = COALESCE(NULLIF($1, ''), name), bot_name = COALESCE(NULLIF($2, ''), bot_name),
 			description = COALESCE($3, description),
 			trigger_type = COALESCE(NULLIF($4, ''), trigger_type), trigger_value = COALESCE($5, trigger_value),
-			lifecycle_status = CASE WHEN published_version IS NULL THEN 'draft' ELSE 'published_with_draft' END,
+			is_active = is_active AND COALESCE($12, true),
+			lifecycle_status = CASE WHEN is_active AND COALESCE($12, true) AND published_version IS NOT NULL THEN 'published_with_draft' ELSE 'draft' END,
 			priority = COALESCE(NULLIF($6, 0), priority), stop_on_match = COALESCE($7, stop_on_match),
 			nodes = COALESCE(NULLIF(NULLIF($8, ''), 'null')::jsonb, nodes), edges = COALESCE(NULLIF(NULLIF($9, ''), 'null')::jsonb, edges),
 			current_version = current_version + 1, updated_at = NOW()
 			WHERE id = $10 AND company_id = $11
 		`, strings.TrimSpace(body.Name), strings.TrimSpace(body.BotName), body.Description, body.TriggerType, body.TriggerValue,
-			body.Priority, body.StopOnMatch, string(body.Nodes), string(body.Edges), flowID, companyID)
+			body.Priority, body.StopOnMatch, string(body.Nodes), string(body.Edges), flowID, companyID, body.IsActive)
 		if err != nil {
 			log.Printf("[BOT] failed to save flow %s: %v", flowID, err)
 			return c.Status(500).JSON(fiber.Map{"error": "Erro ao salvar rascunho"})
@@ -2166,7 +2173,19 @@ func runCampaignSender(ctx context.Context, svc *services.Container, campaignID,
 
 		// Sending with WhatsApp down spends every recipient's attempts.
 		var instanceStatus string
-		if err := svc.DB.QueryRowContext(ctx, "SELECT COALESCE(status, '') FROM whatsapp_instances WHERE instance_name = $1 AND company_id = $2", instanceName, companyID).Scan(&instanceStatus); err != nil && err != sql.ErrNoRows {
+		err = svc.DB.QueryRowContext(ctx, `
+			SELECT instance_name, COALESCE(status, '') FROM whatsapp_instances
+			WHERE company_id = $1 AND (instance_name = $2 OR channel_id = (SELECT channel_id FROM campaigns WHERE id = $3))
+			ORDER BY (instance_name = $2) DESC LIMIT 1
+		`, companyID, instanceName, campaignID).Scan(&instanceName, &instanceStatus)
+		if err == sql.ErrNoRows {
+			// It was removed and will never reconnect. Paused, the campaign can
+			// be resumed through another WhatsApp by whoever looks after it.
+			log.Printf("[CAMPAIGN] %s paused: WhatsApp instance %s no longer exists", campaignID, instanceName)
+			_, err = svc.DB.ExecContext(ctx, "UPDATE campaigns SET status = 'paused', updated_at = NOW() WHERE id = $1 AND status = 'sending'", campaignID)
+			return err
+		}
+		if err != nil {
 			return err
 		}
 		if instanceStatus != "connected" {
@@ -2430,6 +2449,11 @@ func SendEmailCampaign(svc *services.Container) fiber.Handler {
 		if !belongsToCompany(svc.DB, "channels", body.ChannelID, companyID) {
 			return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "Caixa de entrada inválida"})
 		}
+		var isEmail bool
+		_ = svc.DB.QueryRow("SELECT type = 'email' FROM channels WHERE id = $1", body.ChannelID).Scan(&isEmail)
+		if !isEmail {
+			return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "Escolha uma caixa de entrada de e-mail"})
+		}
 		if body.Subject == "" {
 			return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "Assunto é obrigatório"})
 		}
@@ -2559,10 +2583,12 @@ func recordEmailCampaignMessage(db *sql.DB, companyID, channelID, userID string,
 		LIMIT 1
 	`, companyID, recipient.ID, channelID).Scan(&conversationID)
 	if err == sql.ErrNoRows {
+		// Kept out of the queue until the person answers, which reopens it.
+		// Without resolved_at it does not count as a finished attendance.
 		conversationID = uuid.New().String()
 		_, err = tx.Exec(`
 			INSERT INTO conversations (id, company_id, contact_id, channel_id, status, subject, last_message_at, last_message_preview)
-			VALUES ($1, $2, $3, $4, 'open', $5, NOW(), $6)
+			VALUES ($1, $2, $3, $4, 'resolved', $5, NOW(), $6)
 		`, conversationID, companyID, recipient.ID, channelID, subject, content)
 	}
 	if err != nil {
@@ -2647,7 +2673,7 @@ func GetMetrics(svc *services.Container) fiber.Handler {
 		// Conversations metrics
 		svc.DB.QueryRow("SELECT COUNT(*) FROM conversations WHERE "+conversationFilter, conversationArgs...).Scan(&totalConversations)
 		svc.DB.QueryRow("SELECT COUNT(*) FROM conversations WHERE "+conversationFilter+" AND status IN ('open', 'in_progress', 'pending')", conversationArgs...).Scan(&openConversations)
-		svc.DB.QueryRow("SELECT COUNT(*) FROM conversations WHERE "+conversationFilter+" AND status = 'resolved'", conversationArgs...).Scan(&resolvedConversations)
+		svc.DB.QueryRow("SELECT COUNT(*) FROM conversations WHERE "+conversationFilter+" AND status = 'resolved' AND resolved_at IS NOT NULL", conversationArgs...).Scan(&resolvedConversations)
 
 		// Messages
 		if assignedTo != "" {
@@ -2762,7 +2788,7 @@ func GetAttendanceMetrics(svc *services.Container) fiber.Handler {
 		svc.DB.QueryRow(queryAttended, args...).Scan(&attended)
 
 		// Resolved
-		queryResolved := fmt.Sprintf("SELECT COUNT(*) FROM conversations c WHERE %s AND c.status = 'resolved'", baseFilter)
+		queryResolved := fmt.Sprintf("SELECT COUNT(*) FROM conversations c WHERE %s AND c.status = 'resolved' AND c.resolved_at IS NOT NULL", baseFilter)
 		svc.DB.QueryRow(queryResolved, args...).Scan(&resolved)
 
 		// Average time of attendance (from created_at to resolved_at)
@@ -2793,10 +2819,10 @@ func GetAnnouncements(svc *services.Container) fiber.Handler {
 
 		rows, _ := svc.DB.Query(`
 			SELECT ia.id, ia.title, ia.content, ia.priority, ia.is_pinned, ia.published_at,
-				   u.name as author_name,
+				   COALESCE(u.name, '') as author_name,
 				   EXISTS(SELECT 1 FROM announcement_reads ar WHERE ar.announcement_id = ia.id AND ar.user_id = $2) as is_read
 			FROM internal_announcements ia
-			JOIN users u ON ia.author_id = u.id
+			LEFT JOIN users u ON ia.author_id = u.id
 			WHERE ia.company_id = $1 AND (ia.expires_at IS NULL OR ia.expires_at > NOW())
 			ORDER BY ia.is_pinned DESC, ia.published_at DESC
 			LIMIT 50
@@ -2935,7 +2961,9 @@ func CreateWidget(svc *services.Container) fiber.Handler {
 			GreetingMessage string `json:"greeting_message"`
 			Position        string `json:"position"`
 		}
-		c.BodyParser(&body)
+		if err := c.BodyParser(&body); err != nil {
+			return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "Invalid request"})
+		}
 
 		if body.PrimaryColor == "" {
 			body.PrimaryColor = "#3B82F6"
@@ -3057,6 +3085,25 @@ func SendWidgetMessage(svc *services.Container) fiber.Handler {
 			return c.Status(fiber.StatusUnauthorized).JSON(fiber.Map{"error": "Sessão do widget inválida ou expirada"})
 		}
 
+		// An open conversation is only continued by the browser that holds its
+		// session token. Matching it by contact let anyone who typed somebody
+		// else's e-mail or phone read that person's whole conversation.
+		conversationID := svc.Auth.OpenWidgetConversation(widgetID, body.VisitorID, sessionToken, companyID)
+		var blocked bool
+		if err := svc.DB.QueryRow(`
+			SELECT EXISTS (
+				SELECT 1 FROM contacts co
+				WHERE co.company_id = $1 AND co.is_blocked
+				  AND (co.custom_fields->>'visitor_id' = $2 OR co.id = (SELECT contact_id FROM conversations WHERE id = NULLIF($3, '')::uuid))
+			)
+		`, companyID, body.VisitorID, conversationID).Scan(&blocked); err != nil {
+			log.Printf("[WIDGET] failed to check visitor of widget %s: %v", widgetID, err)
+			return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "Tente novamente em instantes"})
+		}
+		if blocked {
+			return c.Status(fiber.StatusForbidden).JSON(fiber.Map{"error": "Este chat não está disponível para você"})
+		}
+
 		messageType := "text"
 		var mediaURL, mediaFileName string
 		if hasFile {
@@ -3077,10 +3124,6 @@ func SendWidgetMessage(svc *services.Container) fiber.Handler {
 		if err != nil {
 			return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": err.Error()})
 		}
-		// An open conversation is only continued by the browser that holds its
-		// session token. Matching it by contact let anyone who typed somebody
-		// else's e-mail or phone read that person's whole conversation.
-		conversationID := svc.Auth.OpenWidgetConversation(widgetID, body.VisitorID, sessionToken, companyID)
 		if conversationID == "" {
 			conversationID, err = createWidgetConversation(svc.DB, companyID, channelID, contactID, body.PageURL)
 			if err == nil {
@@ -3398,7 +3441,7 @@ func GetWidgetEmbedScript(svc *services.Container) fiber.Handler {
   var sessionToken=localStorage.getItem("vgon_ws")||"";
   var savedName=localStorage.getItem("vgon_wn")||"";
   var savedContact=localStorage.getItem("vgon_we")||"";
-  var seen={}, ws=null, pollTimer=null, typingTimer=null, unread=0, panelOpen=false;
+  var seen={}, ws=null, pollTimer=null, typingTimer=null, unread=0, panelOpen=false, sending=0;
   function css(el,s){for(var k in s)el.style[k]=s[k];}
   function esc(s){return String(s||"").replace(/[<>&"]/g,function(x){return{"<":"&lt;",">":"&gt;","&":"&amp;",'"':"&quot;"}[x]});}
   function iconRobot(size){
@@ -3469,8 +3512,14 @@ func GetWidgetEmbedScript(svc *services.Container) fiber.Handler {
     }catch(e){setTimeout(connectWS,4000);}
   }
   function poll(){
-    if(!conversationId)return;
-    fetch(apiBase+"/api/widget/"+widgetId+"/messages?conversation_id="+encodeURIComponent(conversationId)+"&visitor_id="+encodeURIComponent(visitorId),{headers:{"X-Widget-Session":sessionToken}}).then(function(r){return r.json();}).then(function(data){
+    // While a message is on its way its id is not known yet, and it would show twice.
+    if(!conversationId||sending)return;
+    var usedToken=sessionToken;
+    fetch(apiBase+"/api/widget/"+widgetId+"/messages?conversation_id="+encodeURIComponent(conversationId)+"&visitor_id="+encodeURIComponent(visitorId),{headers:{"X-Widget-Session":usedToken}}).then(function(r){
+      if(r.status===401&&!sending&&usedToken===sessionToken){sessionToken="";localStorage.removeItem("vgon_ws");handleConversationClosed();}
+      return r.ok?r.json():{};
+    }).then(function(data){
+      if(sending)return;
       if(data.status==="resolved"){handleConversationClosed();return;}
       var log=document.getElementById("vgon-log");if(!log)return;
       (data.messages||[]).forEach(function(m){appendMsg(log,m.content,m.sender_type==="contact",window.__vgonColor||"#4452f2",m.id,m.sender_name||"",m.sender_avatar||"",m.created_at,m.message_type,m.media_url);});
@@ -3491,13 +3540,14 @@ func GetWidgetEmbedScript(svc *services.Container) fiber.Handler {
     msg=(msg||"").trim();if(!msg)return;
     var name=savedName, contact=savedContact;
     var log=document.getElementById("vgon-log");
-    var tempId="t-"+Date.now();appendMsg(log,msg,true,window.__vgonColor||"#4452f2",tempId);
+    var tempId="t-"+Date.now();sending++;appendMsg(log,msg,true,window.__vgonColor||"#4452f2",tempId);
     fetch(apiBase+"/api/widget/"+widgetId+"/message",{method:"POST",headers:{"Content-Type":"application/json","X-Widget-Session":sessionToken},body:JSON.stringify({visitor_id:visitorId,name:name,email:contact.indexOf("@")>=0?contact:"",phone:contact.indexOf("@")>=0?"":contact,message:msg,media_base64:media||"",file_name:fileName||"",page_url:location.href})}).then(function(r){return r.json();}).then(function(data){
+      sending--;
       if(data.error){systemNote("Não enviado: "+data.error);return;}
       if(data.session_token){sessionToken=data.session_token;localStorage.setItem("vgon_ws",sessionToken);}
       if(data.conversation_id){if(ws&&conversationId&&conversationId!==data.conversation_id){try{ws.close();}catch(e){}ws=null;}conversationId=data.conversation_id;localStorage.setItem("vgon_wc",conversationId);connectWS();setScreen("chat");}
       if(data.message_id)seen[data.message_id]=true;
-    }).catch(function(){systemNote("Mensagem não enviada. Verifique sua conexão.");});
+    }).catch(function(){sending=Math.max(0,sending-1);systemNote("Mensagem não enviada. Verifique sua conexão.");});
   }
   function openPanel(){panelOpen=true;setUnread(0);var panel=document.getElementById("vgon-panel");var bubble=document.getElementById("vgon-bubble");if(panel)panel.style.display="flex";if(bubble)bubble.style.display="none";if(savedName&&savedContact||conversationId){setScreen("chat");poll();connectWS();}else{setScreen("welcome");}}
   function minimizePanel(){panelOpen=false;var panel=document.getElementById("vgon-panel");var bubble=document.getElementById("vgon-bubble");if(panel)panel.style.display="none";if(bubble)bubble.style.display="flex";}
@@ -3645,6 +3695,20 @@ func GetQuickReplies(svc *services.Container) fiber.Handler {
 	}
 }
 
+// quickReplyShortcutTaken ignores the reply being edited (exceptID), so one
+// that was already repeated can still have its text changed.
+func quickReplyShortcutTaken(db *sql.DB, companyID, shortcut, exceptID string) bool {
+	var taken bool
+	_ = db.QueryRow(`
+		SELECT EXISTS (
+			SELECT 1 FROM quick_replies WHERE company_id = $1 AND LOWER(TRIM(shortcut)) = LOWER($2) AND id::text <> $3
+		) AND NOT EXISTS (
+			SELECT 1 FROM quick_replies WHERE id::text = $3 AND LOWER(TRIM(shortcut)) = LOWER($2)
+		)
+	`, companyID, shortcut, exceptID).Scan(&taken)
+	return taken
+}
+
 func CreateQuickReply(svc *services.Container) fiber.Handler {
 	return func(c *fiber.Ctx) error {
 		companyID := c.Locals("company_id").(string)
@@ -3660,8 +3724,12 @@ func CreateQuickReply(svc *services.Container) fiber.Handler {
 			return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "Invalid request"})
 		}
 
-		if body.Shortcut == "" || body.Content == "" {
+		body.Shortcut = strings.TrimSpace(body.Shortcut)
+		if body.Shortcut == "" || strings.TrimSpace(body.Content) == "" {
 			return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "Atalho e conteúdo são obrigatórios"})
+		}
+		if quickReplyShortcutTaken(svc.DB, companyID, body.Shortcut, "") {
+			return c.Status(fiber.StatusConflict).JSON(fiber.Map{"error": "Já existe uma resposta rápida com este atalho"})
 		}
 
 		id := uuid.New().String()
@@ -3695,16 +3763,24 @@ func UpdateQuickReply(svc *services.Container) fiber.Handler {
 			return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "Invalid request"})
 		}
 
-		if body.Shortcut == "" || body.Content == "" {
+		body.Shortcut = strings.TrimSpace(body.Shortcut)
+		if body.Shortcut == "" || strings.TrimSpace(body.Content) == "" {
 			return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "Atalho e conteúdo são obrigatórios"})
 		}
+		if quickReplyShortcutTaken(svc.DB, companyID, body.Shortcut, replyID) {
+			return c.Status(fiber.StatusConflict).JSON(fiber.Map{"error": "Já existe uma resposta rápida com este atalho"})
+		}
 
-		_, err := svc.DB.Exec(`
+		result, err := svc.DB.Exec(`
 			UPDATE quick_replies SET shortcut = $1, title = $2, content = $3, category = $4, updated_at = NOW()
 			WHERE id = $5 AND company_id = $6
 		`, body.Shortcut, body.Title, body.Content, body.Category, replyID, companyID)
 		if err != nil {
-			return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": err.Error()})
+			log.Printf("[QUICK_REPLIES] failed to update %s: %v", replyID, err)
+			return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "Não foi possível salvar a resposta rápida"})
+		}
+		if rowsAffected(result) == 0 {
+			return c.Status(fiber.StatusNotFound).JSON(fiber.Map{"error": "Resposta rápida não encontrada"})
 		}
 
 		return c.JSON(fiber.Map{"message": "Quick reply updated"})
