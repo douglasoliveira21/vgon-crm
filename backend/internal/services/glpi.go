@@ -171,11 +171,29 @@ func (g *GLPIService) GetTicket(sessionToken string, ticketID int) (*GLPITicket,
 	return &ticket, nil
 }
 
-// GetEntities retrieves entities available in GLPI
+const glpiEntityPage = 100
+
+// GetEntities retrieves every entity available in GLPI, page by page.
 func (g *GLPIService) GetEntities(sessionToken string) ([]GLPIEntity, error) {
-	req, err := http.NewRequest("GET", g.baseURL+"/Entity?range=0-100", nil)
+	entities := []GLPIEntity{}
+	for len(entities) < 200*glpiEntityPage {
+		page, total, err := g.entitiesFrom(sessionToken, len(entities))
+		if err != nil {
+			return nil, err
+		}
+		entities = append(entities, page...)
+		if len(page) == 0 || len(entities) >= total {
+			break
+		}
+	}
+	return entities, nil
+}
+
+// entitiesFrom returns one page and how many entities there are in all.
+func (g *GLPIService) entitiesFrom(sessionToken string, start int) ([]GLPIEntity, int, error) {
+	req, err := http.NewRequest("GET", fmt.Sprintf("%s/Entity?range=%d-%d", g.baseURL, start, start+glpiEntityPage-1), nil)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("App-Token", g.appToken)
@@ -183,20 +201,23 @@ func (g *GLPIService) GetEntities(sessionToken string) ([]GLPIEntity, error) {
 
 	resp, err := g.client.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("failed to get entities: %w", err)
+		return nil, 0, fmt.Errorf("failed to get entities: %w", err)
 	}
 	defer resp.Body.Close()
 
-	if resp.StatusCode != http.StatusOK {
+	// 206 is GLPI saying there are more pages.
+	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusPartialContent {
 		respBody, _ := io.ReadAll(resp.Body)
-		return nil, fmt.Errorf("GLPI get entities failed (%d): %s", resp.StatusCode, string(respBody))
+		return nil, 0, fmt.Errorf("GLPI get entities failed (%d): %s", resp.StatusCode, string(respBody))
 	}
 
 	var entities []GLPIEntity
 	if err := json.NewDecoder(resp.Body).Decode(&entities); err != nil {
-		return nil, err
+		return nil, 0, err
 	}
-	return entities, nil
+	_, totalText, _ := strings.Cut(resp.Header.Get("Content-Range"), "/")
+	total, _ := strconv.Atoi(strings.TrimSpace(totalText))
+	return entities, total, nil
 }
 
 // GetEntity retrieves a specific entity by ID

@@ -328,6 +328,10 @@ func UpdateTenant(svc *services.Container) fiber.Handler {
 		if req.IsActive != nil {
 			updates = append(updates, "is_active = $"+itoa(argIdx))
 			args = append(args, *req.IsActive)
+			if *req.IsActive {
+				// The same as restoring: a date left behind would still erase it.
+				updates = append(updates, "suspended_at = NULL", "deletion_scheduled_at = NULL")
+			}
 			argIdx++
 		}
 
@@ -553,7 +557,7 @@ func cleanupTenantReferences(tx *sql.Tx, tenantID string) error {
 
 // PurgeExpiredTenants permanently removes tenants whose recovery window has ended.
 func PurgeExpiredTenants(db *sql.DB) error {
-	rows, err := db.Query("SELECT id FROM companies WHERE deletion_scheduled_at IS NOT NULL AND deletion_scheduled_at <= NOW()")
+	rows, err := db.Query("SELECT id FROM companies WHERE COALESCE(is_active, false) = false AND deletion_scheduled_at <= NOW()")
 	if err != nil {
 		return err
 	}
@@ -580,7 +584,7 @@ func PurgeExpiredTenants(db *sql.DB) error {
 			return err
 		}
 		if err = cleanupTenantReferences(tx, tenantID); err == nil {
-			_, err = tx.Exec("DELETE FROM companies WHERE id = $1 AND deletion_scheduled_at <= NOW()", tenantID)
+			_, err = tx.Exec("DELETE FROM companies WHERE id = $1 AND COALESCE(is_active, false) = false AND deletion_scheduled_at <= NOW()", tenantID)
 		}
 		if err != nil {
 			tx.Rollback()

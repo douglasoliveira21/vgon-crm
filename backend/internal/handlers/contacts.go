@@ -174,6 +174,10 @@ func MergeContacts(svc *services.Container) fiber.Handler {
 				return c.Status(500).JSON(fiber.Map{"error": "Erro ao transferir o histórico do contato"})
 			}
 		}
+		if err := joinOpenConversations(tx, companyID, primaryID); err != nil {
+			log.Printf("[CONTACTS] failed to join the open conversations of %s: %v", primaryID, err)
+			return c.Status(500).JSON(fiber.Map{"error": "Erro ao unir as conversas abertas"})
+		}
 		// The duplicate may itself have absorbed others; that record follows
 		// the surviving contact, otherwise it blocks the deletion below.
 		if _, err := tx.Exec(`UPDATE contact_merge_history SET primary_contact_id = $1 WHERE primary_contact_id = $2 AND company_id = $3`,
@@ -198,6 +202,59 @@ func MergeContacts(svc *services.Container) fiber.Handler {
 		logAuditEvent(svc.DB, c, "contact.merge", "contact", primaryID, fiber.Map{"merged_contact_id": body.DuplicateID})
 		return c.JSON(fiber.Map{"message": "Contatos mesclados", "contact_id": primaryID})
 	}
+}
+
+// joinOpenConversations leaves one open conversation per channel, the most
+// recent. Both contacts may have been in service, and a person's next message
+// lands in only one of them. The others are closed without resolved_at, so they
+// do not count as finished attendances.
+func joinOpenConversations(tx *sql.Tx, companyID, contactID string) error {
+	rows, err := tx.Query(`
+		SELECT c.id::text, FIRST_VALUE(c.id::text) OVER (
+			PARTITION BY c.channel_id ORDER BY COALESCE(c.last_message_at, c.created_at) DESC, c.id)
+		FROM conversations c LEFT JOIN channels ch ON ch.id = c.channel_id
+		WHERE c.company_id = $1 AND c.contact_id = $2 AND COALESCE(c.status, 'open') <> 'resolved' AND COALESCE(ch.type, '') <> 'email'
+		ORDER BY COALESCE(c.last_message_at, c.created_at) DESC
+	`, companyID, contactID)
+	if err != nil {
+		return err
+	}
+	extra := [][2]string{}
+	for rows.Next() {
+		var id, kept string
+		if err := rows.Scan(&id, &kept); err != nil {
+			rows.Close()
+			return err
+		}
+		if id != kept {
+			extra = append(extra, [2]string{id, kept})
+		}
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	for _, pair := range extra {
+		if _, err := tx.Exec(`
+			UPDATE conversations kept SET
+				assigned_to = COALESCE(kept.assigned_to, other.assigned_to), team_id = COALESCE(kept.team_id, other.team_id),
+				status = CASE WHEN kept.status = 'open' AND kept.assigned_to IS NULL AND other.assigned_to IS NOT NULL THEN 'in_progress' ELSE kept.status END,
+				unread_count = COALESCE(kept.unread_count, 0) + COALESCE(other.unread_count, 0), updated_at = NOW()
+			FROM conversations other WHERE other.id = $1 AND kept.id = $2
+		`, pair[0], pair[1]); err != nil {
+			return err
+		}
+		for _, query := range []string{
+			`UPDATE conversations SET status = 'resolved', unread_count = 0, updated_at = NOW() WHERE id = $1`,
+			`DELETE FROM glpi_flow_states WHERE conversation_id = $1`,
+			`UPDATE bot_executions SET status = 'cancelled', completed_at = NOW() WHERE conversation_id = $1 AND status IN ('waiting', 'external_wait')`,
+		} {
+			if _, err := tx.Exec(query, pair[0]); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 func GetContacts(svc *services.Container) fiber.Handler {
@@ -346,6 +403,11 @@ func UpdateContact(svc *services.Container) fiber.Handler {
 			return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "Invalid request body"})
 		}
 
+		// The form always sends the consent fields; only a change is history.
+		var oldStatus, oldSource, oldText string
+		_ = svc.DB.QueryRow(`SELECT COALESCE(consent_status, 'unknown'), COALESCE(consent_source, ''), COALESCE(consent_text, '')
+			FROM contacts WHERE id = $1 AND company_id = $2`, contactID, companyID).Scan(&oldStatus, &oldSource, &oldText)
+
 		contact, err := svc.Contact.UpdateContact(contactID, companyID, &req)
 		if errors.Is(err, services.ErrContactPhoneInUse) {
 			return c.Status(fiber.StatusConflict).JSON(fiber.Map{"error": err.Error()})
@@ -391,7 +453,8 @@ func UpdateContact(svc *services.Container) fiber.Handler {
 			}
 		}
 		logAuditEvent(svc.DB, c, "contact.update", "contact", contactID, fiber.Map{"name": contact.Name, "email": contact.Email, "phone": contact.Phone})
-		if req.ConsentStatus != nil && *req.ConsentStatus != "" {
+		if req.ConsentStatus != nil && *req.ConsentStatus != "" && (*req.ConsentStatus != oldStatus ||
+			(req.ConsentSource != nil && *req.ConsentSource != oldSource) || (req.ConsentText != nil && *req.ConsentText != oldText)) {
 			recordContactConsent(svc.DB, companyID, contactID, c.Locals("user_id").(string), *req.ConsentStatus, stringPtrValue(req.ConsentSource), stringPtrValue(req.OptOutReason), stringPtrValue(req.ConsentText), c.IP(), c.Get("User-Agent"))
 		}
 

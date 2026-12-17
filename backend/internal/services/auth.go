@@ -442,7 +442,7 @@ func (s *AuthService) sendPasswordResetEmail(to, name, resetLink string) error {
 		body,
 	}, "\r\n")
 
-	return smtp.SendMail(host+":"+port, auth, from, []string{to}, []byte(message))
+	return deliverSMTP(host+":"+port, host, auth, from, to, []byte(message), port == "465")
 }
 
 func (s *AuthService) GetUserByID(userID string) (*models.User, error) {

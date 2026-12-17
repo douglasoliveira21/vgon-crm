@@ -88,11 +88,30 @@ func (s *EvolutionService) monitorWhatsAppInstances() {
 					updated_at = NOW()
 				WHERE id = $2
 			`, status, id)
+			if status == "connected" {
+				s.clearWhatsAppDownAlert(companyID, instanceName)
+			}
 		}
 
 		if previousStatus == "connected" && status != "connected" {
 			s.createWhatsAppDownAlert(companyID, id, channelID, instanceName, status)
 		}
+	}
+}
+
+const whatsAppDownTitle = "Instância WhatsApp desconectada"
+
+func whatsAppDownText(instanceName string) string {
+	return "A instância " + instanceName + " saiu do status conectado."
+}
+
+// clearWhatsAppDownAlert takes the notice down once the number is back, or
+// before a newer one replaces it.
+func (s *EvolutionService) clearWhatsAppDownAlert(companyID, instanceName string) {
+	if _, err := s.db.Exec(`
+		DELETE FROM internal_announcements WHERE company_id = $1 AND title = $2 AND POSITION($3 IN content) = 1
+	`, companyID, whatsAppDownTitle, whatsAppDownText(instanceName)); err != nil {
+		log.Printf("[WHATSAPP_MONITOR] failed to clear the alert of %s: %v", instanceName, err)
 	}
 }
 
@@ -115,12 +134,13 @@ func (s *EvolutionService) createWhatsAppDownAlert(companyID, instanceID, channe
 		return
 	}
 
-	title := "Instância WhatsApp desconectada"
-	content := "A instância " + instanceName + " saiu do status conectado. Status atual: " + status + "."
+	s.clearWhatsAppDownAlert(companyID, instanceName)
+	title := whatsAppDownTitle
+	content := whatsAppDownText(instanceName) + " Status atual: " + status + "."
 	announcementID := uuid.New().String()
 	_, _ = s.db.Exec(`
-		INSERT INTO internal_announcements (id, company_id, author_id, title, content, priority, target_type, is_pinned)
-		VALUES ($1, $2, $3, $4, $5, 'urgent', 'all', true)
+		INSERT INTO internal_announcements (id, company_id, author_id, title, content, priority, target_type, is_pinned, expires_at)
+		VALUES ($1, $2, $3, $4, $5, 'urgent', 'all', true, NOW() + INTERVAL '7 days')
 	`, announcementID, companyID, authorID, title, content)
 
 	metadata, _ := json.Marshal(map[string]string{

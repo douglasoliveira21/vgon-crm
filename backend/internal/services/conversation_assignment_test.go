@@ -30,6 +30,9 @@ func TestTransferConversationToTeamPreservesAssignedAgent(t *testing.T) {
 	mock.ExpectQuery(regexp.QuoteMeta("SELECT EXISTS (SELECT 1 FROM teams WHERE id = $1 AND company_id = $2)")).
 		WithArgs(teamID, "tenant-a").
 		WillReturnRows(sqlmock.NewRows([]string{"exists"}).AddRow(true))
+	mock.ExpectQuery("other.status <> 'resolved'").
+		WithArgs("conversation-a", "tenant-a").
+		WillReturnRows(sqlmock.NewRows([]string{"exists"}).AddRow(false))
 	mock.ExpectExec(regexp.QuoteMeta("UPDATE conversations SET team_id = $1, updated_at = NOW()")).
 		WithArgs(teamID, "conversation-a", "tenant-a").
 		WillReturnResult(sqlmock.NewResult(0, 1))

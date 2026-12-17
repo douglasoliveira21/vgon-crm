@@ -90,6 +90,8 @@ func (e *BotEngine) ResumeDurableExecutions() error {
 		  ON instance.channel_id = conversation.channel_id AND instance.company_id = flow.company_id
 		LEFT JOIN contacts contact ON contact.id = execution.contact_id
 		WHERE execution.status = 'running'
+		  -- A removed contact leaves nobody to go on with.
+		  AND execution.conversation_id IS NOT NULL AND execution.contact_id IS NOT NULL
 		  AND NOT EXISTS (
 			SELECT 1 FROM durable_jobs job
 			WHERE job.job_type = 'automation.execute'
@@ -107,7 +109,8 @@ func (e *BotEngine) ResumeDurableExecutions() error {
 		if err := rows.Scan(&payload.FlowID, &payload.TriggerType, &payload.CompanyID,
 			&payload.ConversationID, &payload.ContactID, &payload.InstanceName, &payload.Phone,
 			&payload.Nodes, &payload.Edges, &payload.StartNodeID, &remainingSeconds); err != nil {
-			return err
+			log.Printf("[BOT] failed to load an execution to resume: %v", err)
+			continue
 		}
 		e.enqueueFlowAt(payload, time.Now().Add(time.Duration(remainingSeconds*float64(time.Second))))
 	}
@@ -810,7 +813,7 @@ func (e *BotEngine) TriggerBot(companyID, conversationID, contactID, channelID, 
 			// Check if this is the first message in conversation
 			var msgCount int
 			e.db.QueryRow("SELECT COUNT(*) FROM messages WHERE conversation_id = $1 AND metadata ->> 'campaign_id' IS NULL", conversationID).Scan(&msgCount)
-			shouldTrigger = msgCount <= 1
+			shouldTrigger = msgCount <= 1 || e.firstMessagesTogether("conversation_id", conversationID)
 
 		case "keyword", "trigger_keyword":
 			keywordsValue := ""
@@ -1237,13 +1240,20 @@ func (e *BotEngine) resumeWaitingExecution(companyID, conversationID, contactID,
 				JOIN bot_flows bf ON bf.id = be.flow_id
 				LEFT JOIN bot_flow_versions published
 				  ON published.flow_id = bf.id AND published.version = bf.published_version
+				JOIN conversations asked ON asked.id = be.conversation_id
+				JOIN conversations current ON current.id = $3
 				WHERE be.contact_id = $1
 					AND bf.company_id = $2
+					-- The answer comes through the number that asked. A closing
+					-- survey is only answered for a while: days later, "bom dia"
+					-- is a new subject.
+					AND asked.channel_id IS NOT DISTINCT FROM current.channel_id
+					AND (COALESCE(asked.status, 'open') <> 'resolved' OR be.started_at > NOW() - INTERVAL '12 hours')
 					AND (be.status = 'waiting' OR (be.status = 'running' AND COALESCE(be.context ->> 'waiting_node_id', '') <> ''))
 					AND bf.is_active = true
 				ORDER BY be.started_at DESC
 				LIMIT 1
-			`, contactID, companyID).Scan(&execID, &flowID, &triggerType, &nodesJSON, &edgesJSON, &waitingNodeID, &executionConversationID)
+			`, contactID, companyID, conversationID).Scan(&execID, &flowID, &triggerType, &nodesJSON, &edgesJSON, &waitingNodeID, &executionConversationID)
 			if err == nil && waitingNodeID != "" && executionConversationID != conversationID {
 				log.Printf("[BOT] Resuming waiting execution from conversation %s using response received in conversation %s for contact %s", executionConversationID, conversationID, contactID)
 			}
@@ -1574,11 +1584,13 @@ func (e *BotEngine) reserveExecution(flowID, conversationID, contactID string, b
 		return false
 	}
 
+	// Whatever waits in a flow that was turned off will never be answered.
 	var execCount int
 	if err := tx.QueryRow(`
 		SELECT COUNT(*)
 		FROM bot_executions
-		WHERE conversation_id = $1 AND (
+		JOIN bot_flows flow ON flow.id = bot_executions.flow_id
+		WHERE conversation_id = $1 AND (status = 'running' OR flow.is_active) AND (
 			status = 'running'
 			OR (NOT $2 AND status = 'waiting')
 			OR (NOT $2 AND status = 'external_wait' AND EXISTS (
@@ -1608,6 +1620,26 @@ func (e *BotEngine) reserveExecution(flowID, conversationID, contactID string, b
 	}
 	e.recordExecutionEvent(execID, "", "execution_started", "running", nil)
 	return true
+}
+
+// EndWaitingExecutions frees the customers who were answering a flow that is
+// being turned off. Their next message starts over with the active flows.
+func EndWaitingExecutions(db *sql.DB, companyID, flowID string) {
+	if _, err := db.Exec(`
+		DELETE FROM glpi_flow_states state USING bot_executions execution, bot_flows flow
+		WHERE execution.conversation_id = state.conversation_id AND execution.status = 'external_wait'
+		  AND flow.id = execution.flow_id AND flow.id = $1 AND flow.company_id = $2
+	`, flowID, companyID); err != nil {
+		log.Printf("[BOT] failed to end GLPI steps of flow %s: %v", flowID, err)
+	}
+	if _, err := db.Exec(`
+		UPDATE bot_executions execution SET status = 'cancelled', completed_at = NOW()
+		FROM bot_flows flow
+		WHERE flow.id = execution.flow_id AND flow.id = $1 AND flow.company_id = $2
+		  AND execution.status IN ('waiting', 'external_wait')
+	`, flowID, companyID); err != nil {
+		log.Printf("[BOT] failed to end executions of flow %s: %v", flowID, err)
+	}
 }
 
 func (e *BotEngine) finishLatestExecution(flowID, conversationID, status string) {

@@ -362,9 +362,10 @@ func (e *GLPIFlowEngine) ActiveConversationForMessage(companyID, conversationID,
 		WHERE c.company_id = $1
 			AND c.contact_id = $2
 			AND c.status != 'resolved'
+			AND c.channel_id IS NOT DISTINCT FROM (SELECT channel_id FROM conversations WHERE id = $3)
 		ORDER BY gfs.updated_at DESC
 		LIMIT 1
-	`, companyID, contactID).Scan(&activeConversationID)
+	`, companyID, contactID, conversationID).Scan(&activeConversationID)
 	if err != nil {
 		return ""
 	}

@@ -13,6 +13,7 @@ import {
   QrCode,
   Trash2,
   RefreshCw,
+  Pencil,
   Power,
   X,
 } from 'lucide-react'
@@ -45,6 +46,12 @@ interface EmailChannel {
     username?: string
     mailbox?: string
     last_uid?: number
+    use_tls?: boolean
+    smtp_host?: string
+    smtp_port?: number
+    smtp_username?: string
+    smtp_use_tls?: boolean
+    max_import?: number
   }
   created_at: string
 }
@@ -91,6 +98,7 @@ export default function ChannelsPage() {
   const [refreshingQRCode, setRefreshingQRCode] = useState(false)
   const [emailForm, setEmailForm] = useState(defaultEmailForm)
   const [showImapForm, setShowImapForm] = useState(false)
+  const [editingEmailId, setEditingEmailId] = useState<string | null>(null)
   const instancesRef = useRef<WhatsAppInstance[]>([])
   const qrInstanceIdRef = useRef<string | null>(null)
 
@@ -135,6 +143,11 @@ export default function ChannelsPage() {
       use_tls: true,
     })
   }
+
+  // Connecting Gmail or Outlook comes back to /channels?tab=email.
+  useEffect(() => {
+    if (new URLSearchParams(window.location.search).get('tab') === 'email') setActiveTab('email')
+  }, [])
 
   useEffect(() => {
     instancesRef.current = instances
@@ -232,23 +245,53 @@ export default function ChannelsPage() {
     }
   }
 
-  const createEmailChannel = async (e: React.FormEvent) => {
+  const closeEmailModal = () => {
+    setShowEmailModal(false)
+    setShowImapForm(false)
+    setEditingEmailId(null)
+    setEmailForm(defaultEmailForm)
+  }
+
+  const editEmailChannel = (channel: EmailChannel) => {
+    const settings = channel.settings || {}
+    setEmailForm({
+      ...defaultEmailForm,
+      provider: settings.provider || 'imap',
+      name: channel.name,
+      imap_host: settings.imap_host || '',
+      imap_port: settings.imap_port || 993,
+      username: settings.username || '',
+      mailbox: settings.mailbox || 'INBOX',
+      use_tls: settings.use_tls ?? true,
+      max_import: settings.max_import || 500,
+      smtp_host: settings.smtp_host || '',
+      smtp_port: settings.smtp_port || 587,
+      smtp_username: settings.smtp_username || '',
+      smtp_use_tls: settings.smtp_use_tls ?? false,
+    })
+    setEditingEmailId(channel.id)
+    setShowImapForm(true)
+    setShowEmailModal(true)
+  }
+
+  const saveEmailChannel = async (e: React.FormEvent) => {
     e.preventDefault()
-    if (!emailForm.name.trim() || !emailForm.imap_host.trim() || !emailForm.username.trim() || !emailForm.password.trim()) {
-      toast.error('Preencha nome, servidor IMAP, usuario e senha')
+    if (!emailForm.name.trim() || !emailForm.imap_host.trim() || !emailForm.username.trim() || (!editingEmailId && !emailForm.password.trim())) {
+      toast.error('Preencha nome, servidor IMAP, usuário e senha')
       return
     }
 
     setSavingEmail(true)
     try {
-      const response = await api.post('/channels/email', emailForm)
-      toast.success(`E-mail conectado. ${response.data.imported || 0} mensagens importadas.`)
+      const response = editingEmailId
+        ? await api.put(`/channels/email/${editingEmailId}`, emailForm)
+        : await api.post('/channels/email', emailForm)
+      toast.success(editingEmailId ? 'Canal de e-mail atualizado' : `E-mail conectado. ${response.data.imported || 0} mensagens importadas.`)
       if (response.data.warning) toast.error(`Falha ao sincronizar: ${response.data.warning}`)
-      setShowEmailModal(false)
-      setEmailForm(defaultEmailForm)
+      closeEmailModal()
       fetchEmailChannels()
     } catch (error: any) {
-      toast.error(error.response?.data?.error || 'Erro ao conectar e-mail')
+      toast.error(error.response?.data?.error || (editingEmailId ? 'Erro ao salvar e-mail' : 'Erro ao conectar e-mail'))
     } finally {
       setSavingEmail(false)
     }
@@ -531,6 +574,15 @@ export default function ChannelsPage() {
                 <button onClick={() => syncEmailChannel(channel.id)} className="p-2 text-gray-400 hover:text-blue-600 hover:bg-blue-50 rounded-lg transition-colors" title="Sincronizar caixa de entrada">
                   <RefreshCw size={18} />
                 </button>
+                {channel.settings?.imap_host ? (
+                  <button onClick={() => editEmailChannel(channel)} className="p-2 text-gray-400 hover:text-primary-600 hover:bg-primary-50 rounded-lg transition-colors" title="Editar">
+                    <Pencil size={18} />
+                  </button>
+                ) : (
+                  <button onClick={() => startEmailOAuth(channel.settings?.provider === 'outlook' ? 'outlook' : 'gmail')} className="p-2 text-gray-400 hover:text-primary-600 hover:bg-primary-50 rounded-lg transition-colors" title="Reconectar conta">
+                    <Power size={18} />
+                  </button>
+                )}
                 <button onClick={() => deleteEmailChannel(channel.id)} className="p-2 text-gray-400 hover:text-red-600 hover:bg-red-50 rounded-lg transition-colors" title="Remover">
                   <Trash2 size={18} />
                 </button>
@@ -554,15 +606,15 @@ export default function ChannelsPage() {
 
       {showEmailModal && (
         <div className="fixed inset-0 bg-black/50 flex items-center justify-center z-50 p-4">
-          <div className="bg-white rounded-2xl p-6 w-full max-w-md">
+          <div className="bg-white rounded-2xl p-6 w-full max-w-md max-h-[90vh] overflow-y-auto">
             <div className="flex items-center justify-between mb-6">
-              <h3 className="text-lg font-semibold text-gray-900">Conectar E-mail</h3>
-              <button onClick={() => setShowEmailModal(false)} className="text-gray-400 hover:text-gray-600">
+              <h3 className="text-lg font-semibold text-gray-900">{editingEmailId ? 'Editar E-mail' : 'Conectar E-mail'}</h3>
+              <button onClick={closeEmailModal} className="text-gray-400 hover:text-gray-600">
                 <X size={20} />
               </button>
             </div>
 
-            <div className="space-y-3 mb-5">
+            {!editingEmailId && <div className="space-y-3 mb-5">
               <button
                 type="button"
                 onClick={() => startEmailOAuth('gmail')}
@@ -599,10 +651,10 @@ export default function ChannelsPage() {
                 </div>
                 <span className="text-sm font-medium text-gray-600">{showImapForm ? 'Ocultar' : 'Configurar'}</span>
               </button>
-            </div>
+            </div>}
 
             {showImapForm && (
-            <form onSubmit={createEmailChannel} className="space-y-4 border-t border-gray-100 pt-5">
+            <form onSubmit={saveEmailChannel} className={editingEmailId ? 'space-y-4' : 'space-y-4 border-t border-gray-100 pt-5'}>
               <div>
                 <label className="block text-sm font-medium text-gray-700 mb-1.5">Nome do canal</label>
                 <input className="input" value={emailForm.name} onChange={e => setEmailForm({ ...emailForm, name: e.target.value })} placeholder="ex: Suporte" required />
@@ -623,7 +675,7 @@ export default function ChannelsPage() {
               </div>
               <div>
                 <label className="block text-sm font-medium text-gray-700 mb-1.5">Senha ou senha de aplicativo</label>
-                <input type="password" className="input" value={emailForm.password} onChange={e => setEmailForm({ ...emailForm, password: e.target.value })} required />
+                <input type="password" className="input" value={emailForm.password} onChange={e => setEmailForm({ ...emailForm, password: e.target.value })} placeholder={editingEmailId ? 'vazio mantém a atual' : ''} required={!editingEmailId} />
               </div>
               <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
                 <div className="col-span-2">
@@ -642,7 +694,7 @@ export default function ChannelsPage() {
                 </div>
                 <div>
                   <label className="block text-sm font-medium text-gray-700 mb-1.5">Senha SMTP</label>
-                  <input type="password" className="input" value={emailForm.smtp_password} onChange={e => setEmailForm({ ...emailForm, smtp_password: e.target.value })} placeholder="vazio usa a mesma senha" />
+                  <input type="password" className="input" value={emailForm.smtp_password} onChange={e => setEmailForm({ ...emailForm, smtp_password: e.target.value })} placeholder={editingEmailId ? 'vazio mantém a atual' : 'vazio usa a mesma senha'} />
                 </div>
               </div>
               <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
@@ -667,10 +719,10 @@ export default function ChannelsPage() {
                 Gmail e Outlook normalmente exigem senha de aplicativo quando a conta tem verificacao em duas etapas.
               </div>
               <div className="flex gap-3 pt-2">
-                <button type="button" onClick={() => setShowEmailModal(false)} className="btn-secondary flex-1">Cancelar</button>
+                <button type="button" onClick={closeEmailModal} className="btn-secondary flex-1">Cancelar</button>
                 <button type="submit" disabled={savingEmail} className="btn-primary flex-1">
-                  {savingEmail ? <Loader2 size={18} className="animate-spin" /> : <Plus size={18} />}
-                  {savingEmail ? 'Conectando...' : 'Conectar'}
+                  {savingEmail ? <Loader2 size={18} className="animate-spin" /> : editingEmailId ? <Pencil size={18} /> : <Plus size={18} />}
+                  {savingEmail ? (editingEmailId ? 'Salvando...' : 'Conectando...') : editingEmailId ? 'Salvar' : 'Conectar'}
                 </button>
               </div>
             </form>

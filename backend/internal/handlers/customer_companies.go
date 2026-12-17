@@ -191,9 +191,12 @@ func DeleteCustomerCompany(svc *services.Container) fiber.Handler {
 	return func(c *fiber.Ctx) error {
 		companyID := c.Locals("company_id").(string)
 		id := c.Params("id")
-		_, err := svc.DB.Exec("DELETE FROM customer_companies WHERE id = $1 AND company_id = $2", id, companyID)
+		result, err := svc.DB.Exec("DELETE FROM customer_companies WHERE id = $1 AND company_id = $2", id, companyID)
 		if err != nil {
 			return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": err.Error()})
+		}
+		if rowsAffected(result) == 0 {
+			return c.Status(fiber.StatusNotFound).JSON(fiber.Map{"error": "Empresa não encontrada"})
 		}
 		return c.JSON(fiber.Map{"message": "Company deleted"})
 	}

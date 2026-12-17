@@ -76,6 +76,7 @@ type SendTextMessageRequest struct {
 	ConversationID string `json:"conversation_id"`
 	Content        string `json:"content"`
 	IsPrivate      bool   `json:"is_private"`
+	ReplyToID      string `json:"reply_to_id"`
 }
 
 // GetConversationMessages returns messages for a conversation
@@ -159,10 +160,28 @@ func (s *MessageService) SaveAndSendMessage(companyID, userID string, req *SendT
 		}
 	}
 
+	// Saved with the message, so colleagues see the quote as it arrives.
+	var replyToID, replyToContent, replyToSender *string
+	if req.ReplyToID != "" {
+		if err := s.db.QueryRow(`
+			SELECT m.id::text, COALESCE(NULLIF(m.content, ''), '📎 Mídia'),
+			       CASE m.sender_type WHEN 'contact' THEN COALESCE(c.name, 'Contato')
+			                          WHEN 'user' THEN COALESCE(u.name, 'Atendente') ELSE 'Assistente' END
+			FROM messages m
+			LEFT JOIN users u ON m.sender_type = 'user' AND m.sender_id = u.id
+			LEFT JOIN conversations conv ON conv.id = m.conversation_id
+			LEFT JOIN contacts c ON c.id = conv.contact_id
+			WHERE m.id = $1 AND m.company_id = $2
+		`, req.ReplyToID, companyID).Scan(&replyToID, &replyToContent, &replyToSender); err != nil {
+			log.Printf("[MESSAGE] failed to load the message quoted by %s: %v", msgID, err)
+		}
+	}
+
 	_, err := s.db.Exec(`
-		INSERT INTO messages (id, conversation_id, company_id, sender_type, sender_id, content, message_type, is_private, status)
-		VALUES ($1, $2, $3, 'user', $4, $5, 'text', $6, 'sent')
-	`, msgID, req.ConversationID, companyID, userID, req.Content, req.IsPrivate)
+		INSERT INTO messages (id, conversation_id, company_id, sender_type, sender_id, content, message_type, is_private, status,
+			reply_to_id, reply_to_content, reply_to_sender)
+		VALUES ($1, $2, $3, 'user', $4, $5, 'text', $6, 'sent', $7, $8, $9)
+	`, msgID, req.ConversationID, companyID, userID, req.Content, req.IsPrivate, replyToID, replyToContent, replyToSender)
 	if err != nil {
 		return nil, fmt.Errorf("failed to save message: %w", err)
 	}
@@ -188,6 +207,8 @@ func (s *MessageService) SaveAndSendMessage(companyID, userID string, req *SendT
 		Content:        &req.Content,
 		MessageType:    "text",
 		IsPrivate:      req.IsPrivate,
+		ReplyToContent: replyToContent,
+		ReplyToSender:  replyToSender,
 		Status:         "sent",
 		CreatedAt:      time.Now(),
 	}
@@ -342,9 +363,19 @@ func (s *MessageService) GetConversations(companyID string, status string, assig
 		query += fmt.Sprintf(` AND EXISTS (
 			SELECT 1 FROM users me
 			JOIN messages m ON m.conversation_id = c.id AND m.sender_type <> 'contact'
-			WHERE me.id = $%d AND (
-				POSITION('@' || LOWER(me.name) IN LOWER(m.content)) > 0
-				OR POSITION('@' || LOWER(split_part(me.email, '@', 1)) IN LOWER(m.content)) > 0
+			-- Longer names that begin like mine are taken out first: "@Ana
+			-- Paula" does not call "Ana".
+			CROSS JOIN LATERAL (
+				SELECT regexp_replace(LOWER(m.content), COALESCE((
+					SELECT string_agg('@' || regexp_replace(LOWER(other.name), '([][\\.^$*+?(){}|-])', '\\\1', 'g'), '|' ORDER BY LENGTH(other.name) DESC)
+					FROM users other
+					WHERE other.company_id = me.company_id AND LENGTH(other.name) > LENGTH(me.name)
+					  AND LEFT(LOWER(other.name), LENGTH(me.name)) = LOWER(me.name)
+				), '(?!)'), ' ', 'g') AS content
+			) note
+			WHERE me.id = $%d AND m.content LIKE '%%@%%' AND (
+				POSITION('@' || LOWER(me.name) IN note.content) > 0
+				OR POSITION('@' || LOWER(split_part(me.email, '@', 1)) IN note.content) > 0
 			)
 		)`, argIdx)
 		args = append(args, conversationIDs[5])
@@ -647,9 +678,17 @@ func (s *MessageService) TransferConversation(conversationID, companyID string, 
 		} else if !sameCompany {
 			return fmt.Errorf("time de destino não encontrado")
 		}
+		if err := refuseSecondOpenConversation(tx, conversationID, companyID); err != nil {
+			return err
+		}
 
+		// A finished conversation goes back to the queue, otherwise the team
+		// would never see it.
 		result, err := tx.Exec(`
-			UPDATE conversations SET team_id = $1, updated_at = NOW()
+			UPDATE conversations SET team_id = $1, updated_at = NOW(),
+				assigned_to = CASE WHEN status = 'resolved' THEN NULL ELSE assigned_to END,
+				resolved_at = CASE WHEN status = 'resolved' THEN NULL ELSE resolved_at END,
+				status = CASE WHEN status = 'resolved' THEN 'open' ELSE status END
 			WHERE id = $2 AND company_id = $3
 		`, *toTeamID, conversationID, companyID)
 		if err != nil {

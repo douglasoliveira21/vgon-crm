@@ -134,7 +134,23 @@ func (e *BotEngine) isFirstMessageOfContact(companyID, contactID string) bool {
 		JOIN conversations c ON c.id = m.conversation_id
 		WHERE c.company_id = $1 AND c.contact_id = $2 AND m.sender_type = 'contact'
 	`, companyID, contactID).Scan(&count)
-	return err == nil && count <= 1
+	return err == nil && (count <= 1 || e.firstMessagesTogether("contact_id", contactID))
+}
+
+// firstMessagesTogether reports whether everything written so far is the
+// customer's opening burst ("oi", "tudo bem?") with no flow started yet. When
+// both are stored before the bot looks, neither is "the first" by counting.
+// column is conversation_id or contact_id.
+func (e *BotEngine) firstMessagesTogether(column, id string) bool {
+	var together bool
+	err := e.db.QueryRow(`
+		SELECT COALESCE(BOOL_AND(m.sender_type = 'contact') AND MIN(m.created_at) > NOW() - INTERVAL '30 seconds', false)
+		   AND NOT EXISTS (SELECT 1 FROM bot_executions WHERE `+column+` = $1)
+		FROM messages m
+		WHERE m.conversation_id IN (SELECT id FROM (SELECT id, id AS conversation_id, contact_id FROM conversations) c WHERE `+column+` = $1)
+		  AND m.metadata ->> 'campaign_id' IS NULL
+	`, id).Scan(&together)
+	return err == nil && together
 }
 
 // campaignReplyMatches reports whether the message being handled is the

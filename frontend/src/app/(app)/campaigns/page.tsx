@@ -416,6 +416,8 @@ function CreateCampaignModal({ campaign, onClose, onCreated }: { campaign: Campa
         : item.media_base64 || item.media_url
     )
     if (validItems.length === 0) { toast.error('Adicione pelo menos um texto ou arquivo'); return }
+    if (!campaign && targetType === 'tag' && !filterTag) { toast.error('Selecione a tag que vai receber a campanha'); return }
+    if (!campaign && targetType === 'selected' && selectedContacts.length === 0) { toast.error('Selecione pelo menos um contato'); return }
     setSaving(true)
     try {
       const firstItem = validItems[0]
@@ -442,7 +444,7 @@ function CreateCampaignModal({ campaign, onClose, onCreated }: { campaign: Campa
       }
       onCreated()
     } catch (error: any) {
-      toast.error(error.response?.data?.error || 'Erro ao criar')
+      toast.error(error.response?.data?.error || (campaign ? 'Erro ao salvar' : 'Erro ao criar'))
     } finally {
       setSaving(false)
     }

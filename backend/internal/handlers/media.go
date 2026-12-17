@@ -77,9 +77,7 @@ func MediaProxy(svc *services.Container) fiber.Handler {
 			if err := scanMedia(data, svc.Config.ClamAVAddr); err != nil {
 				return c.Status(fiber.StatusUnprocessableEntity).JSON(fiber.Map{"error": "Arquivo bloqueado pela verificação de segurança"})
 			}
-			c.Set("Content-Type", getMimeType(messageType))
-			c.Set("Cache-Control", "private, max-age=300")
-			return c.Send(data)
+			return sendMedia(c, data, messageType, getMimeType(messageType))
 		}
 
 		// Try to get media via Evolution API's getBase64FromMediaMessage
@@ -120,11 +118,9 @@ func MediaProxy(svc *services.Container) fiber.Handler {
 				contentType = getMimeType(messageType)
 			}
 
-			c.Set("Content-Type", contentType)
 			if resp.ContentLength > 25*1024*1024 {
 				return c.Status(fiber.StatusRequestEntityTooLarge).JSON(fiber.Map{"error": "Mídia excede o limite permitido"})
 			}
-			c.Set("Cache-Control", "private, max-age=300")
 
 			body, err := io.ReadAll(io.LimitReader(resp.Body, 25*1024*1024+1))
 			if err != nil || len(body) > 25*1024*1024 {
@@ -134,7 +130,7 @@ func MediaProxy(svc *services.Container) fiber.Handler {
 				log.Printf("[MEDIA] Malware scan rejected %s: %v", messageID, err)
 				return c.Status(fiber.StatusUnprocessableEntity).JSON(fiber.Map{"error": "Arquivo bloqueado pela verificação de segurança"})
 			}
-			return c.Send(body)
+			return sendMedia(c, body, messageType, contentType)
 		}
 
 		// Decode base64 and serve
@@ -147,7 +143,6 @@ func MediaProxy(svc *services.Container) fiber.Handler {
 			mimeType = getMimeType(messageType)
 		}
 
-		c.Set("Content-Type", mimeType)
 		if len(decoded) > 25*1024*1024 {
 			return c.Status(fiber.StatusRequestEntityTooLarge).JSON(fiber.Map{"error": "Mídia excede o limite permitido"})
 		}
@@ -155,10 +150,44 @@ func MediaProxy(svc *services.Container) fiber.Handler {
 			log.Printf("[MEDIA] Malware scan rejected %s: %v", messageID, err)
 			return c.Status(fiber.StatusUnprocessableEntity).JSON(fiber.Map{"error": "Arquivo bloqueado pela verificação de segurança"})
 		}
-		c.Set("Cache-Control", "private, max-age=300")
-
-		return c.Send(decoded)
+		return sendMedia(c, decoded, messageType, mimeType)
 	}
+}
+
+// sendMedia serves a file the way players need it. Safari only plays audio and
+// video whose type is right and that can be fetched in parts.
+func sendMedia(c *fiber.Ctx, data []byte, messageType, mimeType string) error {
+	c.Set("Content-Type", mediaContentType(data, messageType, mimeType))
+	c.Set("Cache-Control", "private, max-age=300")
+	c.Set("Accept-Ranges", "bytes")
+	if c.Get("Range") == "" || len(data) == 0 {
+		return c.Send(data)
+	}
+	requested, err := c.Range(len(data))
+	if err != nil || requested.Type != "bytes" || len(requested.Ranges) != 1 {
+		return c.Send(data)
+	}
+	part := requested.Ranges[0]
+	c.Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", part.Start, part.End, len(data)))
+	return c.Status(fiber.StatusPartialContent).Send(data[part.Start : part.End+1])
+}
+
+// mediaContentType trusts the file itself over the generic type of its kind:
+// an MP3 announced as OGG does not play everywhere.
+func mediaContentType(data []byte, messageType, fallback string) string {
+	if messageType == "document" {
+		return fallback
+	}
+	detected := http.DetectContentType(data)
+	switch {
+	case detected == "application/ogg":
+		return "audio/ogg"
+	case messageType == "audio" && strings.HasPrefix(detected, "video/"):
+		return "audio/" + strings.TrimPrefix(detected, "video/")
+	case strings.HasPrefix(detected, "image/"), strings.HasPrefix(detected, "audio/"), strings.HasPrefix(detected, "video/"):
+		return detected
+	}
+	return fallback
 }
 
 func signedMediaPath(messageID, companyID, secret string, expiresAt time.Time) string {

@@ -1028,6 +1028,9 @@ func UpdateBotFlow(svc *services.Container) fiber.Handler {
 		if affected == 0 {
 			return c.Status(404).JSON(fiber.Map{"error": "Fluxo não encontrado"})
 		}
+		if body.IsActive != nil && !*body.IsActive {
+			services.EndWaitingExecutions(svc.DB, companyID, flowID)
+		}
 		_, _ = svc.DB.Exec(`
 			INSERT INTO bot_flow_versions
 				(id, flow_id, company_id, version, name, bot_name, description, trigger_type,
@@ -1100,6 +1103,7 @@ func UnpublishBotFlow(svc *services.Container) fiber.Handler {
 		if affected, _ := result.RowsAffected(); affected == 0 {
 			return c.Status(404).JSON(fiber.Map{"error": "Fluxo não encontrado"})
 		}
+		services.EndWaitingExecutions(svc.DB, companyID, c.Params("id"))
 		logAuditEvent(svc.DB, c, "automation.unpublish", "bot_flow", c.Params("id"), nil)
 		return c.JSON(fiber.Map{"message": "Automação desativada"})
 	}
@@ -1349,6 +1353,7 @@ func DeleteBotFlow(svc *services.Container) fiber.Handler {
 		companyID := c.Locals("company_id").(string)
 		flowID := c.Params("id")
 
+		services.EndWaitingExecutions(svc.DB, companyID, flowID)
 		if err := deleteOwnedRecord(svc.DB, "bot_flows", flowID, companyID); err == sql.ErrNoRows {
 			return c.Status(fiber.StatusNotFound).JSON(fiber.Map{"error": "Automação não encontrada"})
 		} else if err != nil {
@@ -1583,14 +1588,26 @@ func CreateCampaign(svc *services.Container) fiber.Handler {
 			Timezone         string                `json:"timezone"`
 			FrequencyCapDays int                   `json:"frequency_cap_days"`
 			TotalContacts    int                   `json:"total_contacts"`
-			FilterTag        string                `json:"filter_tag"`
-			ContactIDs       []string              `json:"contact_ids"`
+			// Left out means everyone; sent empty means nobody was chosen.
+			FilterTag  *string   `json:"filter_tag"`
+			ContactIDs *[]string `json:"contact_ids"`
 		}
 		if err := c.BodyParser(&body); err != nil {
 			return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "Invalid request"})
 		}
 		if strings.TrimSpace(body.Name) == "" {
 			return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "Nome da campanha é obrigatório"})
+		}
+		filterTag, contactIDs := "", []string{}
+		if body.FilterTag != nil {
+			if filterTag = strings.TrimSpace(*body.FilterTag); filterTag == "" {
+				return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "Selecione a tag que vai receber a campanha"})
+			}
+		}
+		if body.ContactIDs != nil {
+			if contactIDs = *body.ContactIDs; len(contactIDs) == 0 {
+				return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "Selecione pelo menos um contato"})
+			}
 		}
 		if body.MessageType == "" {
 			body.MessageType = "text"
@@ -1641,7 +1658,7 @@ func CreateCampaign(svc *services.Container) fiber.Handler {
 			return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": err.Error()})
 		}
 
-		totalContacts, err := createCampaignRecipients(tx, id, companyID, body.FilterTag, body.ContactIDs)
+		totalContacts, err := createCampaignRecipients(tx, id, companyID, filterTag, contactIDs)
 		if err != nil {
 			return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": err.Error()})
 		}

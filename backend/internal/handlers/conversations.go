@@ -605,6 +605,7 @@ func SendTextMessage(svc *services.Container) fiber.Handler {
 			ConversationID: conversationID,
 			Content:        body.Content,
 			IsPrivate:      body.IsPrivate,
+			ReplyToID:      stringPtrValue(body.ReplyToID),
 		}
 
 		msg, err := svc.Message.SaveAndSendMessage(companyID, userID, req)
@@ -703,24 +704,6 @@ func SendTextMessage(svc *services.Container) fiber.Handler {
 		// A note, or a message that could not be sent, is not an answer.
 		if !body.IsPrivate {
 			svc.Message.MarkFirstResponse(conversationID, companyID)
-		}
-
-		// Save reply-to info if replying
-		if body.ReplyToID != nil && *body.ReplyToID != "" {
-			var replyContent, replySender string
-			svc.DB.QueryRow(`
-				SELECT COALESCE(m.content, '📎 Mídia'),
-					   CASE WHEN m.sender_type = 'user' THEN COALESCE(u.name, 'Atendente') ELSE COALESCE(c.name, 'Contato') END
-				FROM messages m
-				LEFT JOIN users u ON m.sender_type = 'user' AND m.sender_id = u.id
-				LEFT JOIN contacts c ON m.sender_type = 'contact' AND m.sender_id = c.id
-				WHERE m.id = $1 AND m.company_id = $2
-			`, *body.ReplyToID, companyID).Scan(&replyContent, &replySender)
-
-			if _, err := svc.DB.Exec("UPDATE messages SET reply_to_id = $1, reply_to_content = $2, reply_to_sender = $3 WHERE id = $4 AND company_id = $5",
-				*body.ReplyToID, replyContent, replySender, msg.ID, companyID); err != nil {
-				log.Printf("[CONVERSATIONS] failed to save reply-to info for message %s: %v", msg.ID, err)
-			}
 		}
 
 		// Push agent message to the widget visitor in real-time (if this is not a private note)

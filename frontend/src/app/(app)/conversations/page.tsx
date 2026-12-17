@@ -1142,7 +1142,7 @@ export default function ConversationsPage() {
       status: 'sent',
       is_private: isNote,
       reply_to_content: replyingTo?.content || undefined,
-      reply_to_sender: replyingTo ? (replyingTo.sender_type === 'user' ? 'Você' : replyingTo.sender_name || 'Contato') : undefined,
+      reply_to_sender: replyingTo ? (replyingTo.sender_type === 'user' ? 'Você' : replyingTo.sender_type === 'contact' ? replyingTo.sender_name || 'Contato' : 'Assistente') : undefined,
       created_at: new Date().toISOString(),
     }
 

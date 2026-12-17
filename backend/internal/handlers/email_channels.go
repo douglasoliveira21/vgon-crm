@@ -87,7 +87,13 @@ func UpdateEmailChannel(svc *services.Container) fiber.Handler {
 		if err := tx.QueryRow("SELECT settings FROM channels WHERE id = $1 AND company_id = $2 AND type = 'email' FOR UPDATE", channelID, companyID).Scan(&currentRaw); err != nil {
 			return c.Status(fiber.StatusNotFound).JSON(fiber.Map{"error": "Canal de e-mail não encontrado"})
 		}
-		current, _ := services.ParseEmailSettingsForHandler(currentRaw, svc.Config.JWTSecret)
+		current, err := services.ParseEmailSettingsForHandler(currentRaw, svc.Config.JWTSecret)
+		if err != nil && strings.TrimSpace(body.Password) == "" {
+			return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "Informe a senha novamente"})
+		}
+		if current.AccessToken != "" || current.RefreshToken != "" {
+			return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "Esta conta foi conectada pelo Google ou pela Microsoft. Use Reconectar"})
+		}
 		settings := emailSettingsFromRequest(body, &current)
 		settingsJSON, _ := services.MarshalEmailSettings(settings, svc.Config.JWTSecret)
 
@@ -102,7 +108,9 @@ func UpdateEmailChannel(svc *services.Container) fiber.Handler {
 		if err != nil {
 			return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": err.Error()})
 		}
-		return c.JSON(fiber.Map{"message": "Canal de e-mail atualizado"})
+		// Tells right away whether the new data works.
+		imported, syncErr := svc.Email.SyncChannel(companyID, channelID)
+		return c.JSON(fiber.Map{"message": "Canal de e-mail atualizado", "imported": imported, "warning": errorString(syncErr)})
 	}
 }
 
@@ -183,7 +191,9 @@ func emailSettingsFromRequest(body emailChannelRequest, current *services.EmailC
 	if settings.SMTPUsername == "" {
 		settings.SMTPUsername = settings.Username
 	}
-	if settings.SMTPPassword == "" {
+	// Left empty, the sending password follows the mailbox one, unless the
+	// channel already had a different password for sending.
+	if settings.SMTPPassword == "" && (current == nil || current.SMTPPassword == current.Password) {
 		settings.SMTPPassword = settings.Password
 	}
 	if settings.SMTPPort == 0 {
@@ -197,7 +207,10 @@ func emailSettingsFromRequest(body emailChannelRequest, current *services.EmailC
 		settings.MaxImport = 500
 	}
 	if current != nil {
-		settings.LastUID = current.LastUID
+		// The position only makes sense in the mailbox it was counted in.
+		if strings.EqualFold(settings.IMAPHost, current.IMAPHost) && strings.EqualFold(settings.Username, current.Username) && settings.Mailbox == current.Mailbox {
+			settings.LastUID = current.LastUID
+		}
 		if settings.Password == "" {
 			settings.Password = current.Password
 		}
