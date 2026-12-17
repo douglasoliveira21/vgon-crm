@@ -7,6 +7,8 @@ import (
 	"html"
 	"log"
 	"net/mail"
+	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -34,7 +36,12 @@ type GLPIFlowState struct {
 	// Messages the description arrived in; only the last one opens the ticket.
 	DescriptionParts int `json:"description_parts"`
 	TicketID         int `json:"ticket_id"` // created ticket id
+	Attempts         int `json:"attempts"`  // wrong answers in a row to the current question
 }
+
+// maxGLPIAttempts is how many wrong answers a question takes before the
+// customer is sent back to the menu instead of being asked for ever.
+const maxGLPIAttempts = 3
 
 type GLPIFlowEngine struct {
 	db    *sql.DB
@@ -129,7 +136,7 @@ func (e *GLPIFlowEngine) StartGLPIFlow(companyID, conversationID, contactID, ins
 		state.Step = "ask_ticket_number"
 		e.saveState(conversationID, state)
 		e.sendBotMessage(companyID, conversationID, instanceName, phone,
-			"🔍 *Consultar Chamado*\n\nPor favor, digite o *número do ticket* que deseja consultar:")
+			"🔍 *Consultar Chamado*\n\nPor favor, digite o *número do ticket* que deseja consultar."+e.wayOutHint(companyID, conversationID))
 		return
 	}
 
@@ -207,7 +214,14 @@ func (e *GLPIFlowEngine) HandleGLPIMessage(companyID, conversationID, contactID,
 		message = normalizeBotInput(message)
 	}
 
-	if wantsOutOfGLPI(state.Step, message) {
+	if wantsGLPIMenu(state.Step, message) && e.hasMenu(companyID, conversationID) {
+		e.sendBotMessage(companyID, conversationID, instanceName, phone, "Tudo bem! Voltando ao menu. 🙂")
+		e.CancelFlow(conversationID)
+		e.resumeBotAfterCompletion(companyID, conversationID, contactID, instanceName, phone, returnToMenuResult)
+		return true
+	}
+
+	if wantsGLPIMenu(state.Step, message) || wantsOutOfGLPI(state.Step, message) {
 		e.sendBotMessage(companyID, conversationID, instanceName, phone, "Tudo bem! Vou seguir com o seu atendimento sem essa informação. 🙂")
 		result := unavailableResult(state.Mode)
 		if state.Mode == "check_cnpj" {
@@ -240,6 +254,61 @@ func (e *GLPIFlowEngine) HandleGLPIMessage(companyID, conversationID, contactID,
 	default:
 		return false
 	}
+}
+
+// wantsGLPIMenu recognises a customer asking to go back to the menu. While the
+// question is a number, any mention of it counts; in the questions answered
+// with free text, only the bare request does.
+func wantsGLPIMenu(step, message string) bool {
+	answer := strings.Trim(foldText(message), " .,!*_")
+	switch answer {
+	case "menu", "voltar", "voltar ao menu", "voltar para o menu", "voltar pro menu", "menu principal":
+		return true
+	}
+	switch step {
+	case "ask_ticket_number":
+		return strings.Contains(answer, "menu") || strings.HasPrefix(answer, "voltar") ||
+			answer == "0" || answer == "nao" || strings.HasPrefix(answer, "nao ") ||
+			answer == "sair" || answer == "cancelar"
+	case "cnpj_lookup", "ask_entity", "confirm_entity", "status_cnpj":
+		return strings.Contains(answer, "menu") || strings.HasPrefix(answer, "voltar")
+	}
+	return false
+}
+
+func (e *GLPIFlowEngine) hasMenu(companyID, conversationID string) bool {
+	return e.bot != nil && e.bot.lastMenuNode(companyID, conversationID) != ""
+}
+
+// wayOutHint tells the customer how to leave the question.
+func (e *GLPIFlowEngine) wayOutHint(companyID, conversationID string) string {
+	if e.hasMenu(companyID, conversationID) {
+		return "\n\nPara voltar, responda *menu*."
+	}
+	return "\n\nSe não tiver o número, responda *sair*."
+}
+
+// askAgain repeats a question after a wrong answer, always saying how to leave
+// it. After maxGLPIAttempts it stops asking and gives the customer the menu
+// back, or lets the bot flow go on when it has none.
+func (e *GLPIFlowEngine) askAgain(companyID, conversationID, instanceName, phone, problem, question string, state *GLPIFlowState) bool {
+	state.Attempts++
+	if state.Attempts < maxGLPIAttempts {
+		e.saveState(conversationID, state)
+		e.sendBotMessage(companyID, conversationID, instanceName, phone, problem+" "+question+e.wayOutHint(companyID, conversationID))
+		return true
+	}
+	result, next := unavailableResult(state.Mode), "Vou seguir com o seu atendimento."
+	if state.Mode == "check_cnpj" {
+		result = "glpi_cnpj_not_found"
+	} else if e.hasMenu(companyID, conversationID) {
+		result, next = returnToMenuResult, "Vou voltar ao menu para você escolher outra opção."
+	}
+	e.sendBotMessage(companyID, conversationID, instanceName, phone, problem+"\n\n"+next)
+	e.addInternalNote(companyID, conversationID, fmt.Sprintf("GLPI: o cliente não conseguiu informar um dado válido após %d tentativas.", state.Attempts))
+	e.CancelFlow(conversationID)
+	e.resumeBotAfterCompletion(companyID, conversationID, state.ContactID, instanceName, phone, result)
+	return true
 }
 
 // wantsOutOfGLPI recognises a customer who cannot or will not answer. Without
@@ -326,9 +395,8 @@ func (e *GLPIFlowEngine) abandon(companyID, conversationID string, state *GLPIFl
 func (e *GLPIFlowEngine) handleCNPJLookup(companyID, conversationID, contactID, instanceName, phone, message string, state *GLPIFlowState) bool {
 	cnpj := cnpjFromMessage(message)
 	if cnpj == "" {
-		e.sendBotMessage(companyID, conversationID, instanceName, phone,
-			"❌ CNPJ inválido. Digite os *14 caracteres do CNPJ*, com ou sem pontuação, ou responda *não tenho* para seguir sem ele:")
-		return true
+		return e.askAgain(companyID, conversationID, instanceName, phone, "❌ CNPJ inválido.",
+			"Digite os *14 caracteres do CNPJ*, com ou sem pontuação, ou responda *não tenho* para seguir sem ele.", state)
 	}
 	state.EntityCNPJ = cnpj
 	if contactID == "" {
@@ -472,9 +540,8 @@ func joinNonEmpty(sep string, parts ...string) string {
 func (e *GLPIFlowEngine) handleAskEntity(companyID, conversationID, instanceName, phone, message string, state *GLPIFlowState) bool {
 	state.EntityCNPJ = cnpjFromMessage(message)
 	if state.EntityCNPJ == "" {
-		e.sendBotMessage(companyID, conversationID, instanceName, phone,
-			"❌ CNPJ inválido. Digite os *14 caracteres do CNPJ*, com ou sem pontuação, ou responda *não tenho* para seguir sem ele:")
-		return true
+		return e.askAgain(companyID, conversationID, instanceName, phone, "❌ CNPJ inválido.",
+			"Digite os *14 caracteres do CNPJ*, com ou sem pontuação, ou responda *não tenho* para seguir sem ele.", state)
 	}
 
 	sessionToken, err := e.glpi.InitSession(e.cfg.UserToken)
@@ -489,15 +556,13 @@ func (e *GLPIFlowEngine) handleAskEntity(companyID, conversationID, instanceName
 	matches, err := e.glpi.FindEntitiesByCNPJ(sessionToken, state.EntityCNPJ)
 	if err != nil {
 		log.Printf("[GLPI-FLOW] Failed to search entity by CNPJ: %v", err)
-		e.sendBotMessage(companyID, conversationID, instanceName, phone,
-			"❌ Não consegui consultar o CNPJ no GLPI. Verifique se o campo *CNPJ* está disponível para pesquisa e tente novamente:")
-		return true
+		return e.askAgain(companyID, conversationID, instanceName, phone, "❌ Não consegui consultar o CNPJ agora.",
+			"Digite o *CNPJ* novamente.", state)
 	}
 
 	if len(matches) == 0 {
-		e.sendBotMessage(companyID, conversationID, instanceName, phone,
-			fmt.Sprintf("❌ Nenhuma empresa encontrada com o CNPJ *%s*.\n\nConfira os números e digite novamente:", FormatCNPJ(state.EntityCNPJ)))
-		return true
+		return e.askAgain(companyID, conversationID, instanceName, phone,
+			fmt.Sprintf("❌ Nenhuma empresa encontrada com o CNPJ *%s*.", FormatCNPJ(state.EntityCNPJ)), "Confira os números e digite novamente.", state)
 	}
 
 	if len(matches) == 1 {
@@ -542,6 +607,7 @@ func (e *GLPIFlowEngine) handleAskEntity(companyID, conversationID, instanceName
 	e.db.Exec("UPDATE glpi_flow_states SET metadata = $1 WHERE conversation_id = $2", string(metaJSON), conversationID)
 
 	state.Step = "confirm_entity"
+	state.Attempts = 0
 	e.saveState(conversationID, state)
 	e.sendBotMessage(companyID, conversationID, instanceName, phone, msg)
 	return true
@@ -572,9 +638,8 @@ func (e *GLPIFlowEngine) handleConfirmEntity(companyID, conversationID, instance
 	var idx int
 	fmt.Sscanf(choice, "%d", &idx)
 	if idx < 1 || idx > len(matchIDsRaw) {
-		e.sendBotMessage(companyID, conversationID, instanceName, phone,
-			"❌ Opção inválida. Digite o *número* da opção ou *0* para buscar novamente:")
-		return true
+		return e.askAgain(companyID, conversationID, instanceName, phone, "❌ Opção inválida.",
+			"Digite o *número* da opção ou *0* para buscar novamente.", state)
 	}
 
 	entityID := int(matchIDsRaw[idx-1].(float64))
@@ -760,9 +825,8 @@ func emailAnswer(message string) (string, bool) {
 func (e *GLPIFlowEngine) handleStatusCNPJ(companyID, conversationID, instanceName, phone, message string, state *GLPIFlowState) bool {
 	cnpj := cnpjFromMessage(message)
 	if cnpj == "" {
-		e.sendBotMessage(companyID, conversationID, instanceName, phone,
-			"❌ CNPJ inválido. Digite os *14 caracteres do CNPJ*, com ou sem pontuação, ou responda *não tenho* para seguir sem ele:")
-		return true
+		return e.askAgain(companyID, conversationID, instanceName, phone, "❌ CNPJ inválido.",
+			"Digite os *14 caracteres do CNPJ*, com ou sem pontuação, ou responda *não tenho* para seguir sem ele.", state)
 	}
 
 	sessionToken, err := e.glpi.InitSession(e.cfg.UserToken)
@@ -779,9 +843,8 @@ func (e *GLPIFlowEngine) handleStatusCNPJ(companyID, conversationID, instanceNam
 		return true
 	}
 	if len(matches) == 0 {
-		e.sendBotMessage(companyID, conversationID, instanceName, phone,
-			fmt.Sprintf("❌ Nenhuma empresa encontrada com o CNPJ *%s*.\n\nConfira e digite novamente:", FormatCNPJ(cnpj)))
-		return true
+		return e.askAgain(companyID, conversationID, instanceName, phone,
+			fmt.Sprintf("❌ Nenhuma empresa encontrada com o CNPJ *%s*.", FormatCNPJ(cnpj)), "Confira e digite novamente.", state)
 	}
 
 	name := matches[0].CompleteName
@@ -791,9 +854,10 @@ func (e *GLPIFlowEngine) handleStatusCNPJ(companyID, conversationID, instanceNam
 	e.saveValidatedCNPJ(state.ContactID, cnpj, matches[0].ID, name)
 	state.EntityCNPJ = cnpj
 	state.Step = "ask_ticket_number"
+	state.Attempts = 0
 	e.saveState(conversationID, state)
 	e.sendBotMessage(companyID, conversationID, instanceName, phone,
-		"✅ Empresa identificada!\n\nAgora, digite o *número do ticket* que deseja consultar:")
+		"✅ Empresa identificada!\n\nAgora, digite o *número do ticket* que deseja consultar."+e.wayOutHint(companyID, conversationID))
 	return true
 }
 
@@ -824,17 +888,14 @@ func (e *GLPIFlowEngine) ticketBelongsTo(sessionToken string, ticket *GLPITicket
 	return false, nil
 }
 
-func (e *GLPIFlowEngine) handleAskTicketNumber(companyID, conversationID, contactID, instanceName, phone, message string, state *GLPIFlowState) bool {
-	ticketNum := strings.TrimSpace(message)
-	// Remove # if present
-	ticketNum = strings.TrimPrefix(ticketNum, "#")
+var firstNumber = regexp.MustCompile(`\d+`)
 
-	var ticketID int
-	fmt.Sscanf(ticketNum, "%d", &ticketID)
+func (e *GLPIFlowEngine) handleAskTicketNumber(companyID, conversationID, contactID, instanceName, phone, message string, state *GLPIFlowState) bool {
+	// "#1234", "chamado 1234", "é o 1234".
+	ticketID, _ := strconv.Atoi(firstNumber.FindString(message))
 	if ticketID <= 0 {
-		e.sendBotMessage(companyID, conversationID, instanceName, phone,
-			"❌ Número inválido. Digite apenas o *número do ticket* (ex: 1234):")
-		return true
+		return e.askAgain(companyID, conversationID, instanceName, phone, "❌ Número inválido.",
+			"Digite apenas o *número do ticket* (ex: 1234).", state)
 	}
 
 	sessionToken, err := e.glpi.InitSession(e.cfg.UserToken)
@@ -848,9 +909,9 @@ func (e *GLPIFlowEngine) handleAskTicketNumber(companyID, conversationID, contac
 
 	ticket, err := e.glpi.GetTicket(sessionToken, ticketID)
 	if err != nil {
-		e.sendBotMessage(companyID, conversationID, instanceName, phone,
-			fmt.Sprintf("❌ Chamado #%d não encontrado. Verifique o número e tente novamente:", ticketID))
-		return true
+		log.Printf("[GLPI-FLOW] failed to get ticket %d: %v", ticketID, err)
+		return e.askAgain(companyID, conversationID, instanceName, phone,
+			fmt.Sprintf("❌ Chamado #%d não encontrado.", ticketID), "Verifique o número e tente novamente.", state)
 	}
 
 	// Ticket numbers are sequential, so anyone can guess another company's.
@@ -868,9 +929,8 @@ func (e *GLPIFlowEngine) handleAskTicketNumber(companyID, conversationID, contac
 	}
 	if !allowed {
 		log.Printf("[GLPI-FLOW] ticket %d (entity %d) does not belong to the company of conversation %s", ticketID, ticket.EntityID, conversationID)
-		e.sendBotMessage(companyID, conversationID, instanceName, phone,
-			fmt.Sprintf("❌ Chamado #%d não encontrado para a sua empresa. Verifique o número e tente novamente:", ticketID))
-		return true
+		return e.askAgain(companyID, conversationID, instanceName, phone,
+			fmt.Sprintf("❌ Chamado #%d não encontrado para a sua empresa.", ticketID), "Verifique o número e tente novamente.", state)
 	}
 
 	statusLabels := map[int]string{

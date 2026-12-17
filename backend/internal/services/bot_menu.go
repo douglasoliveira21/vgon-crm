@@ -2,6 +2,7 @@ package services
 
 import (
 	"database/sql"
+	"encoding/json"
 	"log"
 	"regexp"
 	"strconv"
@@ -119,6 +120,77 @@ func chooseNextNodeIDForResponse(node BotNode, outgoing []BotEdge, response stri
 		found = target
 	}
 	return found, found != ""
+}
+
+// returnToMenuResult is how an external block (GLPI) asks the flow to show the
+// last menu again instead of following its own output.
+const returnToMenuResult = "return_to_menu"
+
+func isMenuNode(node BotNode, outgoing []BotEdge) bool {
+	switch getNodeType(node) {
+	case "ask_options", "buttons", "send_buttons", "send_list", "list_options":
+		return true
+	case "ask_question", "ask_text", "wait_response":
+		// Menus written as plain text branch on the answer.
+		branches := 0
+		for _, edge := range outgoing {
+			if !strings.Contains(strings.ToLower(edge.Label), "timeout") {
+				branches++
+			}
+		}
+		return branches > 1
+	}
+	return false
+}
+
+// lastMenuNode returns the last menu the customer saw in the flow now running
+// in the conversation, or "" when it has shown none.
+func (e *BotEngine) lastMenuNode(companyID, conversationID string) string {
+	var execID string
+	var nodesJSON, edgesJSON json.RawMessage
+	err := e.db.QueryRow(`
+		SELECT be.id, COALESCE(published.nodes, bf.nodes), COALESCE(published.edges, bf.edges)
+		FROM bot_executions be
+		JOIN bot_flows bf ON bf.id = be.flow_id
+		LEFT JOIN bot_flow_versions published
+		  ON published.flow_id = bf.id AND published.version = bf.published_version
+		WHERE be.conversation_id = $1 AND bf.company_id = $2 AND be.status IN ('running', 'external_wait')
+		ORDER BY be.started_at DESC
+		LIMIT 1
+	`, conversationID, companyID).Scan(&execID, &nodesJSON, &edgesJSON)
+	if err != nil {
+		return ""
+	}
+	nodes, err := parseBotNodes(nodesJSON)
+	if err != nil {
+		return ""
+	}
+	edges, _ := parseBotEdges(edgesJSON)
+	outgoing := buildOutgoingEdges(edges)
+	menus := map[string]bool{}
+	for _, node := range nodes {
+		if isMenuNode(node, outgoing[node.ID]) {
+			menus[node.ID] = true
+		}
+	}
+
+	rows, err := e.db.Query(`
+		SELECT node_id FROM bot_execution_events
+		WHERE execution_id = $1 AND event_type = 'execution_waiting' AND status = 'waiting' AND node_id IS NOT NULL
+		ORDER BY created_at DESC
+	`, execID)
+	if err != nil {
+		log.Printf("[BOT] Failed to find the last menu of execution %s: %v", execID, err)
+		return ""
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var nodeID string
+		if rows.Scan(&nodeID) == nil && menus[nodeID] {
+			return nodeID
+		}
+	}
+	return ""
 }
 
 // repeatMenu asks again after an answer that matches no option. The execution

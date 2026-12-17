@@ -191,6 +191,9 @@ func (g *fakeGLPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		g.Unlock()
 		w.WriteHeader(http.StatusCreated)
 		reply(map[string]interface{}{"id": 77})
+	case strings.HasPrefix(path, "/Ticket/") && path != "/Ticket/77":
+		w.WriteHeader(http.StatusNotFound)
+		reply([]string{"ERROR_ITEM_NOT_FOUND"})
 	case path == "/Ticket/77":
 		reply(map[string]interface{}{"id": 77, "name": "Folha de pagamento", "entities_id": 5, "status": 2})
 	default:
@@ -292,4 +295,80 @@ func TestGLPIBlockedForOtherCompanies(t *testing.T) {
 	if f.botMessages("CNPJ") != 0 || len(fake.opened()) != 0 {
 		t.Fatal("another company reached the helpdesk")
 	}
+}
+
+// A customer who does not find the ticket must be able to leave the question.
+func TestGLPITicketNotFoundGoesBackToMenu(t *testing.T) {
+	menuFixture := func(t *testing.T, afterCheck ...interface{}) *botFixture {
+		f, _ := glpiFixture(t, "glpi_check_status")
+		edges := append([]interface{}{
+			flowEdge("e1", "t", "m", ""), flowEdge("e2", "m", "g", "Opção 1"), flowEdge("e3", "m", "s", "Opção 2"),
+		}, afterCheck...)
+		f.exec(`UPDATE bot_flows SET nodes = $2, edges = $3 WHERE company_id = $1`, f.company, flowJSON([]interface{}{
+			flowNode("t", "trigger_inbox_message", nil),
+			flowNode("m", "ask_options", map[string]interface{}{"question": "MENU", "options": []string{"Ver chamado", "Suporte"}}),
+			flowNode("g", "glpi_check_status", nil),
+			flowNode("s", "send_text", map[string]interface{}{"message": "SUPORTE"}),
+			flowNode("e", "send_text", map[string]interface{}{"message": "SEGUIU"}),
+		}), flowJSON(edges))
+		f.exec(`UPDATE contacts SET glpi_cnpj = $2, glpi_entity_id = 5, glpi_entity_name = 'Empresa' WHERE id = $1`, f.contact, glpiCNPJ)
+		f.sayOnWhatsApp("oi")
+		f.eventually("menu", func() bool { return f.botMessages("MENU") == 1 && f.status() == "waiting" })
+		f.sayOnWhatsApp("1")
+		f.eventually("ticket question", func() bool { return f.botMessages("responda *menu*") == 1 && f.status() == "external_wait" })
+		return f
+	}
+	backAtMenu := func(f *botFixture) {
+		f.t.Helper()
+		f.eventually("menu again", func() bool { return f.botMessages("MENU") == 2 && f.status() == "waiting" })
+		if f.engine.glpiFlow.HasActiveFlow(f.conv) {
+			f.t.Fatal("the ticket question is still open")
+		}
+		f.sayOnWhatsApp("2")
+		f.eventually("another option works", func() bool { return f.botMessages("SUPORTE") == 1 })
+		if f.botMessages("SEGUIU") != 0 {
+			f.t.Fatal("went on as if the ticket had been found")
+		}
+	}
+
+	for _, answer := range []string{"menu", "Quero voltar ao menu", "voltar", "0", "não tenho", "sair"} {
+		t.Run(answer, func(t *testing.T) {
+			f := menuFixture(t, flowEdge("e4", "g", "e", ""))
+			f.tellGLPI("9999")
+			if f.botMessages("#9999 não encontrado") != 1 {
+				t.Fatal("missing ticket was not reported")
+			}
+			f.tellGLPI(answer)
+			backAtMenu(f)
+		})
+	}
+	t.Run("three wrong numbers", func(t *testing.T) {
+		f := menuFixture(t)
+		for _, answer := range []string{"9999", "abc", "chamado 8888"} {
+			f.tellGLPI(answer)
+		}
+		if f.botMessages("#8888 não encontrado") != 1 {
+			t.Fatal("the number inside a sentence was not read")
+		}
+		backAtMenu(f)
+	})
+	t.Run("a right number still works", func(t *testing.T) {
+		f := menuFixture(t, flowEdge("e4", "g", "e", ""))
+		f.tellGLPI("9999")
+		f.tellGLPI("77")
+		f.eventually("ticket", func() bool { return f.botMessages("Folha de pagamento") == 1 && f.botMessages("SEGUIU") == 1 })
+	})
+}
+
+// Without a menu in the flow the question still ends.
+func TestGLPITicketNotFoundWithoutMenu(t *testing.T) {
+	f, _ := glpiFixture(t, "glpi_check_status")
+	f.sayOnWhatsApp("oi")
+	f.botSaid(1)
+	f.eventually("waiting", func() bool { return f.status() == "external_wait" })
+	f.tellGLPI(glpiCNPJ)
+	for _, answer := range []string{"9999", "8888", "7777"} {
+		f.tellGLPI(answer)
+	}
+	f.eventually("flow goes on", func() bool { return f.botMessages("SEGUIU") == 1 && !f.engine.glpiFlow.HasActiveFlow(f.conv) })
 }

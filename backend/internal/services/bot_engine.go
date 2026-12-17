@@ -1474,7 +1474,14 @@ func (e *BotEngine) ResumeAfterExternalNode(companyID, conversationID, contactID
 		return
 	}
 	outgoingBySource := buildOutgoingEdges(edges)
-	nextID := chooseNextNodeIDForExternalResult(externalNode, outgoingBySource[externalNodeID], resultMessage, nodesByID)
+	nextID := ""
+	if resultMessage != returnToMenuResult {
+		nextID = chooseNextNodeIDForExternalResult(externalNode, outgoingBySource[externalNodeID], resultMessage, nodesByID)
+	}
+	if nextID == "" && (resultMessage == returnToMenuResult || resultMessage == "glpi_unavailable") {
+		// Nothing was solved: ending here would leave the customer in silence.
+		nextID = e.lastMenuNode(companyID, conversationID)
+	}
 	if nextID == "" {
 		e.db.Exec("UPDATE bot_executions SET status = 'completed', completed_at = NOW() WHERE id = $1", execID)
 		log.Printf("[BOT] External node %s completed without next node for flow %s", externalNodeID, flowID)
