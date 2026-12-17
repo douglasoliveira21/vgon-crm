@@ -123,7 +123,7 @@ func (e *GLPIFlowEngine) StartGLPIFlow(companyID, conversationID, contactID, ins
 			state.Step = "status_cnpj"
 			e.saveState(conversationID, state)
 			e.sendBotMessage(companyID, conversationID, instanceName, phone,
-				"🔍 *Consultar Chamado*\n\nPrimeiro, digite o *CNPJ da empresa* (com ou sem pontuação):")
+				"🔍 *Consultar Chamado*\n\nPrimeiro, digite o *CNPJ da empresa* (com ou sem pontuação).\n\nSe não tiver, responda *não tenho*.")
 			return
 		}
 		state.Step = "ask_ticket_number"
@@ -146,7 +146,7 @@ func (e *GLPIFlowEngine) StartGLPIFlow(companyID, conversationID, contactID, ins
 		state.Step = "cnpj_lookup"
 		e.saveState(conversationID, state)
 		e.sendBotMessage(companyID, conversationID, instanceName, phone,
-			"🔎 *Consulta de Cliente*\n\nPara verificar se você já é nosso cliente, digite o *CNPJ da empresa* (com ou sem pontuação):")
+			"🔎 *Consulta de Cliente*\n\nPara verificar se você já é nosso cliente, digite o *CNPJ da empresa* (com ou sem pontuação).\n\nSe não tiver, responda *não tenho*.")
 		return
 	}
 
@@ -172,7 +172,7 @@ func (e *GLPIFlowEngine) StartGLPIFlow(companyID, conversationID, contactID, ins
 	e.saveState(conversationID, state)
 
 	e.sendBotMessage(companyID, conversationID, instanceName, phone,
-		"🎫 *Abertura de Chamado*\n\nPara abrir um chamado, preciso de algumas informações.\n\nPrimeiro, digite o *CNPJ da empresa* (com ou sem pontuação):")
+		"🎫 *Abertura de Chamado*\n\nPara abrir um chamado, preciso de algumas informações.\n\nPrimeiro, digite o *CNPJ da empresa* (com ou sem pontuação).\n\nSe não tiver, responda *não tenho*.")
 }
 
 // HandleGLPIMessage processes user responses during the GLPI flow
@@ -207,6 +207,17 @@ func (e *GLPIFlowEngine) HandleGLPIMessage(companyID, conversationID, contactID,
 		message = normalizeBotInput(message)
 	}
 
+	if wantsOutOfGLPI(state.Step, message) {
+		e.sendBotMessage(companyID, conversationID, instanceName, phone, "Tudo bem! Vou seguir com o seu atendimento sem essa informação. 🙂")
+		result := unavailableResult(state.Mode)
+		if state.Mode == "check_cnpj" {
+			result = "glpi_cnpj_not_found"
+		}
+		e.CancelFlow(conversationID)
+		e.resumeBotAfterCompletion(companyID, conversationID, contactID, instanceName, phone, result)
+		return true
+	}
+
 	switch state.Step {
 	case "cnpj_lookup":
 		return e.handleCNPJLookup(companyID, conversationID, contactID, instanceName, phone, message, state)
@@ -229,6 +240,35 @@ func (e *GLPIFlowEngine) HandleGLPIMessage(companyID, conversationID, contactID,
 	default:
 		return false
 	}
+}
+
+// wantsOutOfGLPI recognises a customer who cannot or will not answer. Without
+// it the CNPJ question repeated itself for as long as they kept writing.
+func wantsOutOfGLPI(step, message string) bool {
+	answer := strings.Trim(foldText(message), " .,!*_")
+	switch answer {
+	case "sair", "cancelar", "parar", "encerrar":
+		return true
+	case "atendente", "humano", "falar com atendente", "quero falar com um atendente":
+		return step != "ask_description" && step != "collect_description"
+	}
+	switch step {
+	case "cnpj_lookup", "ask_entity", "status_cnpj":
+		if cnpjFromMessage(message) != "" {
+			return false
+		}
+		if answer == "0" || answer == "nao" {
+			return true
+		}
+		for _, phrase := range []string{"nao tenho", "nao sei", "nao possuo", "nao tem", "nao lembro", "sem cnpj", "atendente", "humano", "pessoa fisica"} {
+			if strings.Contains(answer, phrase) {
+				return true
+			}
+		}
+	case "ask_ticket_number":
+		return answer == "0" || strings.HasPrefix(answer, "nao ") || answer == "nao"
+	}
+	return false
 }
 
 // HasActiveFlow checks if a conversation has an active GLPI flow
@@ -287,7 +327,7 @@ func (e *GLPIFlowEngine) handleCNPJLookup(companyID, conversationID, contactID, 
 	cnpj := cnpjFromMessage(message)
 	if cnpj == "" {
 		e.sendBotMessage(companyID, conversationID, instanceName, phone,
-			"❌ CNPJ inválido. Digite os *14 caracteres do CNPJ*, com ou sem pontuação:")
+			"❌ CNPJ inválido. Digite os *14 caracteres do CNPJ*, com ou sem pontuação, ou responda *não tenho* para seguir sem ele:")
 		return true
 	}
 	state.EntityCNPJ = cnpj
@@ -433,7 +473,7 @@ func (e *GLPIFlowEngine) handleAskEntity(companyID, conversationID, instanceName
 	state.EntityCNPJ = cnpjFromMessage(message)
 	if state.EntityCNPJ == "" {
 		e.sendBotMessage(companyID, conversationID, instanceName, phone,
-			"❌ CNPJ inválido. Digite os *14 caracteres do CNPJ*, com ou sem pontuação:")
+			"❌ CNPJ inválido. Digite os *14 caracteres do CNPJ*, com ou sem pontuação, ou responda *não tenho* para seguir sem ele:")
 		return true
 	}
 
@@ -690,7 +730,7 @@ func (e *GLPIFlowEngine) openTicket(companyID, conversationID, contactID, instan
 
 	// Update contact info in CRM
 	if contactID != "" {
-		e.db.Exec("UPDATE contacts SET name = $1, email = $2, company_name = $3 WHERE id = $4 AND (name IS NULL OR name = '' OR name = phone)",
+		e.db.Exec("UPDATE contacts SET name = $1, email = COALESCE(NULLIF($2, ''), email), company_name = $3 WHERE id = $4 AND (name IS NULL OR name = '' OR name = phone)",
 			state.FullName, state.Email, state.EntityName, contactID)
 	}
 }
@@ -721,7 +761,7 @@ func (e *GLPIFlowEngine) handleStatusCNPJ(companyID, conversationID, instanceNam
 	cnpj := cnpjFromMessage(message)
 	if cnpj == "" {
 		e.sendBotMessage(companyID, conversationID, instanceName, phone,
-			"❌ CNPJ inválido. Digite os *14 caracteres do CNPJ*, com ou sem pontuação:")
+			"❌ CNPJ inválido. Digite os *14 caracteres do CNPJ*, com ou sem pontuação, ou responda *não tenho* para seguir sem ele:")
 		return true
 	}
 

@@ -20,6 +20,9 @@ import (
 
 const campaignMessageDelay = 2 * time.Minute
 
+// campaignReconnectDelay is how often a campaign checks whether WhatsApp is back.
+var campaignReconnectDelay = 30 * time.Second
+
 // ============================================
 // TEAMS
 // ============================================
@@ -104,6 +107,9 @@ func CreateTeam(svc *services.Container) fiber.Handler {
 			return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "Invalid request"})
 		}
 
+		if body.Name = strings.TrimSpace(body.Name); body.Name == "" {
+			return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "Informe o nome do time"})
+		}
 		if body.DistributionRule == "" {
 			body.DistributionRule = "manual"
 		}
@@ -138,6 +144,9 @@ func UpdateTeam(svc *services.Container) fiber.Handler {
 			return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "Invalid request"})
 		}
 
+		if body.Name = strings.TrimSpace(body.Name); body.Name == "" {
+			return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "Informe o nome do time"})
+		}
 		if body.DistributionRule == "" {
 			body.DistributionRule = "manual"
 		}
@@ -145,12 +154,15 @@ func UpdateTeam(svc *services.Container) fiber.Handler {
 			return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "Regra de distribuição inválida"})
 		}
 
-		_, err := svc.DB.Exec(`
+		result, err := svc.DB.Exec(`
 			UPDATE teams SET name = $1, description = $2, distribution_rule = $3, updated_at = NOW()
 			WHERE id = $4 AND company_id = $5
 		`, body.Name, body.Description, body.DistributionRule, teamID, companyID)
 		if err != nil {
 			return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": err.Error()})
+		}
+		if updated, _ := result.RowsAffected(); updated == 0 {
+			return c.Status(fiber.StatusNotFound).JSON(fiber.Map{"error": "Time não encontrado"})
 		}
 
 		return c.JSON(fiber.Map{"message": "Team updated"})
@@ -673,6 +685,9 @@ func CreateDeal(svc *services.Container) fiber.Handler {
 		if body.Title == "" {
 			return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "Informe o título da oportunidade"})
 		}
+		if body.Value < 0 {
+			return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "O valor não pode ser negativo"})
+		}
 
 		var stageInFunnel bool
 		_ = svc.DB.QueryRow(`SELECT EXISTS (SELECT 1 FROM funnel_stages WHERE id::text = $1 AND funnel_id::text = $2)`, body.StageID, body.FunnelID).Scan(&stageInFunnel)
@@ -897,6 +912,19 @@ func GetBotFlow(svc *services.Container) fiber.Handler {
 	}
 }
 
+// looseText also accepts a number: the screen sends the minutes of an
+// inactivity flow as one.
+type looseText string
+
+func (t *looseText) UnmarshalJSON(raw []byte) error {
+	var text string
+	if json.Unmarshal(raw, &text) != nil {
+		text = string(raw)
+	}
+	*t = looseText(text)
+	return nil
+}
+
 func CreateBotFlow(svc *services.Container) fiber.Handler {
 	return func(c *fiber.Ctx) error {
 		companyID := c.Locals("company_id").(string)
@@ -906,7 +934,7 @@ func CreateBotFlow(svc *services.Container) fiber.Handler {
 			BotName      string          `json:"bot_name"`
 			Description  string          `json:"description"`
 			TriggerType  string          `json:"trigger_type"`
-			TriggerValue string          `json:"trigger_value"`
+			TriggerValue looseText       `json:"trigger_value"`
 			Priority     int             `json:"priority"`
 			StopOnMatch  *bool           `json:"stop_on_match"`
 			Nodes        json.RawMessage `json:"nodes"`
@@ -916,6 +944,9 @@ func CreateBotFlow(svc *services.Container) fiber.Handler {
 			return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "Invalid request"})
 		}
 
+		if body.Name = strings.TrimSpace(body.Name); body.Name == "" {
+			return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "Informe o nome do fluxo"})
+		}
 		if body.Nodes == nil {
 			body.Nodes = json.RawMessage("[]")
 		}
@@ -951,39 +982,39 @@ func UpdateBotFlow(svc *services.Container) fiber.Handler {
 		companyID := c.Locals("company_id").(string)
 		flowID := c.Params("id")
 
+		// Whatever is left out keeps its current value.
 		var body struct {
 			Name         string          `json:"name"`
 			BotName      string          `json:"bot_name"`
-			Description  string          `json:"description"`
+			Description  *string         `json:"description"`
 			TriggerType  string          `json:"trigger_type"`
-			TriggerValue string          `json:"trigger_value"`
-			IsActive     bool            `json:"is_active"`
+			TriggerValue *looseText      `json:"trigger_value"`
 			Priority     int             `json:"priority"`
 			StopOnMatch  *bool           `json:"stop_on_match"`
 			Nodes        json.RawMessage `json:"nodes"`
 			Edges        json.RawMessage `json:"edges"`
 		}
-		c.BodyParser(&body)
-		if body.Priority == 0 {
+		if err := c.BodyParser(&body); err != nil {
+			return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "Invalid request"})
+		}
+		if body.Priority == 0 && body.TriggerType != "" {
 			body.Priority = defaultBotFlowPriority(body.TriggerType)
-		}
-		if strings.TrimSpace(body.BotName) == "" {
-			body.BotName = "Assistente"
-		}
-		stopOnMatch := true
-		if body.StopOnMatch != nil {
-			stopOnMatch = *body.StopOnMatch
 		}
 
 		result, err := svc.DB.Exec(`
-			UPDATE bot_flows SET name = $1, bot_name = $2, description = $3, trigger_type = $4, trigger_value = $5,
+			UPDATE bot_flows SET
+			name = COALESCE(NULLIF($1, ''), name), bot_name = COALESCE(NULLIF($2, ''), bot_name),
+			description = COALESCE($3, description),
+			trigger_type = COALESCE(NULLIF($4, ''), trigger_type), trigger_value = COALESCE($5, trigger_value),
 			lifecycle_status = CASE WHEN published_version IS NULL THEN 'draft' ELSE 'published_with_draft' END,
-			priority = $6, stop_on_match = $7,
-			nodes = $8, edges = $9, current_version = current_version + 1, updated_at = NOW()
+			priority = COALESCE(NULLIF($6, 0), priority), stop_on_match = COALESCE($7, stop_on_match),
+			nodes = COALESCE(NULLIF(NULLIF($8, ''), 'null')::jsonb, nodes), edges = COALESCE(NULLIF(NULLIF($9, ''), 'null')::jsonb, edges),
+			current_version = current_version + 1, updated_at = NOW()
 			WHERE id = $10 AND company_id = $11
-		`, body.Name, body.BotName, body.Description, body.TriggerType, body.TriggerValue,
-			body.Priority, stopOnMatch, body.Nodes, body.Edges, flowID, companyID)
+		`, strings.TrimSpace(body.Name), strings.TrimSpace(body.BotName), body.Description, body.TriggerType, body.TriggerValue,
+			body.Priority, body.StopOnMatch, string(body.Nodes), string(body.Edges), flowID, companyID)
 		if err != nil {
+			log.Printf("[BOT] failed to save flow %s: %v", flowID, err)
 			return c.Status(500).JSON(fiber.Map{"error": "Erro ao salvar rascunho"})
 		}
 		affected, _ := result.RowsAffected()
@@ -1468,7 +1499,6 @@ func normalizeCampaignItems(items []campaignMessageItem, legacyContent, legacyTy
 			continue
 		}
 		item.MediaBase64 = ""
-		item.MediaFileName = ""
 		normalized = append(normalized, item)
 	}
 	if len(normalized) == 0 {
@@ -2134,6 +2164,18 @@ func runCampaignSender(ctx context.Context, svc *services.Container, campaignID,
 			return err
 		}
 
+		// Sending with WhatsApp down spends every recipient's attempts.
+		var instanceStatus string
+		if err := svc.DB.QueryRowContext(ctx, "SELECT COALESCE(status, '') FROM whatsapp_instances WHERE instance_name = $1 AND company_id = $2", instanceName, companyID).Scan(&instanceStatus); err != nil && err != sql.ErrNoRows {
+			return err
+		}
+		if instanceStatus != "connected" {
+			log.Printf("[CAMPAIGN] %s is waiting for WhatsApp instance %s to reconnect", campaignID, instanceName)
+			if !waitForCampaign(ctx, campaignReconnectDelay) {
+				return ctx.Err()
+			}
+			continue
+		}
 		_, _ = svc.DB.ExecContext(ctx, "UPDATE campaign_contacts SET locked_at = NOW(), last_attempt_at = NOW() WHERE id = $1", campaignContactID)
 		err = sendCampaignItems(svc, campaignID, campaignContactID, instanceName, phone, items, name, phone, email, companyName)
 		if err != nil {
@@ -2248,7 +2290,10 @@ func sendCampaignItems(svc *services.Container, campaignID, campaignContactID, i
 		case "audio":
 			externalID, err = svc.Evolution.SendAudioMessage(instanceName, phone, publicCampaignMediaURL(svc, item.MediaURL))
 		case "image", "video", "document":
-			externalID, err = svc.Evolution.SendMediaMessage(instanceName, phone, item.Type, publicCampaignMediaURL(svc, item.MediaURL), text, "")
+			if item.Type == "document" && item.MediaFileName == "" {
+				item.MediaFileName = "Documento" + filepath.Ext(item.MediaURL)
+			}
+			externalID, err = svc.Evolution.SendMediaMessage(instanceName, phone, item.Type, publicCampaignMediaURL(svc, item.MediaURL), text, item.MediaFileName)
 		default:
 			externalID, err = svc.Evolution.SendTextMessage(instanceName, phone, text)
 		}
@@ -2263,14 +2308,15 @@ func sendCampaignItems(svc *services.Container, campaignID, campaignContactID, i
 			externalID = fmt.Sprintf("local:%s:%d", campaignContactID, index)
 		}
 		if _, dbErr := svc.DB.Exec(`
-			INSERT INTO campaign_contact_messages (id, campaign_id, campaign_contact_id, external_id, message_type, item_index, status)
-			VALUES ($1, $2, $3, $4, $5, $6, 'sent')
+			INSERT INTO campaign_contact_messages (id, campaign_id, campaign_contact_id, external_id, message_type, item_index, status, content, media_url, media_filename)
+			VALUES ($1, $2, $3, $4, $5, $6, 'sent', $7, NULLIF($8, ''), NULLIF($9, ''))
 			ON CONFLICT (external_id) DO UPDATE SET
 				status = EXCLUDED.status,
 				updated_at = NOW()
-		`, uuid.New().String(), campaignID, campaignContactID, externalID, item.Type, index); dbErr != nil {
+		`, uuid.New().String(), campaignID, campaignContactID, externalID, item.Type, index, text, item.MediaURL, item.MediaFileName); dbErr != nil {
 			log.Printf("[CAMPAIGN] failed to record item %d for recipient %s: %v", index, campaignContactID, dbErr)
 		}
+		svc.Evolution.ShowCampaignMessages(campaignContactID)
 		if index < len(items)-1 {
 			time.Sleep(time.Second)
 		}
@@ -2416,10 +2462,7 @@ func SendEmailCampaign(svc *services.Container) fiber.Handler {
 		for recipientIndex, recipient := range recipients {
 			subject := renderCampaignMessage(body.Subject, recipient.Name, recipient.Phone, recipient.Email, recipient.CompanyName)
 			content := renderCampaignMessage(body.Content, recipient.Name, recipient.Phone, recipient.Email, recipient.CompanyName)
-			content += fmt.Sprintf(
-				`<hr style="margin-top:32px;border:0;border-top:1px solid #e5e7eb"><p style="font-size:12px;color:#6b7280">Não deseja mais receber estes e-mails? <a href="%s">Cancelar inscrição</a>.</p>`,
-				unsubscribeURL(svc, companyID, recipient.ID),
-			)
+			content += "\n\n--\nNão deseja mais receber estes e-mails? Cancele a inscrição: " + unsubscribeURL(svc, companyID, recipient.ID)
 			jobKey := batchID + ":" + recipient.ID
 			_, err := svc.Jobs.Enqueue(companyID, "campaign.email.send", jobKey, emailCampaignJobPayload{
 				JobKey: jobKey, CompanyID: companyID, UserID: userID, ChannelID: body.ChannelID,
@@ -2837,8 +2880,10 @@ func MarkAnnouncementRead(svc *services.Container) fiber.Handler {
 		announcementID := c.Params("id")
 
 		if _, err := svc.DB.Exec(`
-			INSERT INTO announcement_reads (announcement_id, user_id) VALUES ($1, $2) ON CONFLICT DO NOTHING
-		`, announcementID, userID); err != nil {
+			INSERT INTO announcement_reads (announcement_id, user_id)
+			SELECT id, $2 FROM internal_announcements WHERE id = $1 AND company_id = $3
+			ON CONFLICT DO NOTHING
+		`, announcementID, userID, c.Locals("company_id")); err != nil {
 			log.Printf("[ANNOUNCEMENTS] failed to mark announcement %s read for user %s: %v", announcementID, userID, err)
 			return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "Failed to mark as read"})
 		}
@@ -2927,14 +2972,20 @@ func UpdateWidget(svc *services.Container) fiber.Handler {
 			Position        string `json:"position"`
 			IsActive        bool   `json:"is_active"`
 		}
-		c.BodyParser(&body)
+		if err := c.BodyParser(&body); err != nil {
+			return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "Invalid request"})
+		}
 
-		if _, err := svc.DB.Exec(`
+		result, err := svc.DB.Exec(`
 			UPDATE widgets SET name = $1, primary_color = $2, greeting_message = $3, position = $4, is_active = $5, updated_at = NOW()
 			WHERE id = $6 AND company_id = $7
-		`, body.Name, body.PrimaryColor, body.GreetingMessage, body.Position, body.IsActive, widgetID, companyID); err != nil {
+		`, body.Name, body.PrimaryColor, body.GreetingMessage, body.Position, body.IsActive, widgetID, companyID)
+		if err != nil {
 			log.Printf("[WIDGETS] failed to update widget %s: %v", widgetID, err)
 			return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "Failed to update widget"})
+		}
+		if updated, _ := result.RowsAffected(); updated == 0 {
+			return c.Status(fiber.StatusNotFound).JSON(fiber.Map{"error": "Widget não encontrado"})
 		}
 
 		return c.JSON(fiber.Map{"message": "Widget updated"})

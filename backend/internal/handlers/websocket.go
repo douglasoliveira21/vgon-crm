@@ -9,6 +9,7 @@ import (
 
 	"github.com/evocrm/backend/internal/config"
 	"github.com/evocrm/backend/internal/middleware"
+	"github.com/evocrm/backend/internal/safe"
 	"github.com/evocrm/backend/internal/services"
 	ws "github.com/evocrm/backend/internal/websocket"
 	"github.com/gofiber/contrib/websocket"
@@ -87,7 +88,7 @@ func WebSocketHandler(hub *ws.Hub, cfg *config.Config, svc *services.Container) 
 		}()
 
 		// Write pump with heartbeat
-		go func() {
+		safe.Go("websocket-write", func() {
 			ticker := time.NewTicker(30 * time.Second)
 			defer ticker.Stop()
 			for {
@@ -105,7 +106,7 @@ func WebSocketHandler(hub *ws.Hub, cfg *config.Config, svc *services.Container) 
 					}
 				}
 			}
-		}()
+		})
 
 		// Read pump
 		for {
@@ -202,13 +203,13 @@ func WidgetWebSocketHandler(hub *ws.Hub, svc *services.Container) fiber.Handler 
 		defer hub.Unregister(client)
 
 		// Write pump — sends messages to the visitor browser
-		go func() {
+		safe.Go("websocket-write", func() {
 			for msg := range client.Send {
 				if err := c.WriteMessage(websocket.TextMessage, msg); err != nil {
 					break
 				}
 			}
-		}()
+		})
 
 		// Read pump — keep connection alive (visitor doesn't send meaningful frames)
 		for {

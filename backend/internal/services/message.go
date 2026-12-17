@@ -295,7 +295,7 @@ func (s *MessageService) GetConversations(companyID string, status string, assig
 			   cc.name as customer_company_name,
 			   co.glpi_cnpj as glpi_cnpj, co.glpi_entity_name as glpi_entity_name,
 			   c.first_response_due_at, c.resolution_due_at, c.first_response_at, c.resolved_at,
-			   u.name as assigned_to_name, t.name as team_name, ch.name as channel_name
+			   u.name as assigned_to_name, t.name as team_name, ch.name as channel_name, ch.type as channel_type
 		FROM conversations c
 		LEFT JOIN contacts co ON c.contact_id = co.id
 		LEFT JOIN customer_companies cc ON COALESCE(c.customer_company_id, co.customer_company_id) = cc.id
@@ -428,7 +428,7 @@ func (s *MessageService) GetConversations(companyID string, status string, assig
 			&conv.CustomerCompanyID, &conv.CustomerCompanyName,
 			&conv.GLPICNPJ, &conv.GLPIEntityName,
 			&conv.FirstResponseDueAt, &conv.ResolutionDueAt, &conv.FirstResponseAt, &conv.ResolvedAt,
-			&conv.AssignedToName, &conv.TeamName, &conv.ChannelName,
+			&conv.AssignedToName, &conv.TeamName, &conv.ChannelName, &conv.ChannelType,
 		)
 		if err != nil {
 			continue
@@ -752,17 +752,51 @@ func (s *MessageService) CloseConversation(conversationID, companyID string) err
 	return nil
 }
 
+// ErrOtherConversationOpen refuses to reopen an old conversation while the
+// contact already has a newer one: the next message would land in only one of
+// them. E-mail is different, each subject is a conversation of its own.
+var ErrOtherConversationOpen = errors.New("Este contato já tem outra conversa aberta neste canal. Continue o atendimento por ela")
+
 // ReopenConversation reopens a resolved conversation
 func (s *MessageService) ReopenConversation(conversationID, companyID string) error {
-	_, err := s.db.Exec(`
-		UPDATE conversations SET status = 'open', resolved_at = NULL, updated_at = NOW()
-		WHERE id = $1 AND company_id = $2
-	`, conversationID, companyID)
-	if err != nil {
+	var otherOpen bool
+	if err := s.db.QueryRow(`
+		SELECT EXISTS (
+			SELECT 1 FROM conversations old
+			JOIN conversations other ON other.company_id = old.company_id AND other.contact_id = old.contact_id
+				AND other.channel_id IS NOT DISTINCT FROM old.channel_id AND other.id <> old.id
+			LEFT JOIN channels ch ON ch.id = old.channel_id
+			WHERE old.id = $1 AND old.company_id = $2 AND other.status <> 'resolved' AND COALESCE(ch.type, '') <> 'email'
+		)
+	`, conversationID, companyID).Scan(&otherOpen); err != nil {
+		return err
+	}
+	if otherOpen {
+		return ErrOtherConversationOpen
+	}
+	if _, err := s.db.Exec(`
+		UPDATE conversations SET status = CASE WHEN assigned_to IS NULL THEN 'open' ELSE 'in_progress' END,
+			resolved_at = NULL, updated_at = NOW()
+		WHERE id = $1 AND company_id = $2 AND status = 'resolved'
+	`, conversationID, companyID); err != nil {
 		return err
 	}
 	s.publishConversationState(companyID, conversationID)
 	return nil
+}
+
+// ReopenToReply puts a resolved conversation back in service before an
+// attendant writes to the customer in it. Sending used to leave it resolved,
+// out of every list, while the customer's answer opened another one.
+func (s *MessageService) ReopenToReply(conversationID, companyID string) error {
+	var status string
+	if err := s.db.QueryRow("SELECT COALESCE(status, 'open') FROM conversations WHERE id = $1 AND company_id = $2", conversationID, companyID).Scan(&status); err != nil {
+		return err
+	}
+	if status != "resolved" {
+		return nil
+	}
+	return s.ReopenConversation(conversationID, companyID)
 }
 
 func (s *MessageService) PauseAutomationForConversation(conversationID string) error {

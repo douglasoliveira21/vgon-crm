@@ -69,13 +69,6 @@ func UpdateEmailChannel(svc *services.Container) fiber.Handler {
 		companyID := c.Locals("company_id").(string)
 		channelID := c.Params("id")
 
-		var currentRaw []byte
-		err := svc.DB.QueryRow("SELECT settings FROM channels WHERE id = $1 AND company_id = $2 AND type = 'email'", channelID, companyID).Scan(&currentRaw)
-		if err != nil {
-			return c.Status(fiber.StatusNotFound).JSON(fiber.Map{"error": "Canal de e-mail não encontrado"})
-		}
-		current, _ := services.ParseEmailSettingsForHandler(currentRaw, svc.Config.JWTSecret)
-
 		var body emailChannelRequest
 		if err := c.BodyParser(&body); err != nil {
 			return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "Invalid request"})
@@ -83,14 +76,29 @@ func UpdateEmailChannel(svc *services.Container) fiber.Handler {
 		if strings.TrimSpace(body.Name) == "" || strings.TrimSpace(body.IMAPHost) == "" || strings.TrimSpace(body.Username) == "" {
 			return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "Nome, servidor IMAP e usuário são obrigatórios"})
 		}
+
+		// Locked, so a sync finishing right now is not undone by this save.
+		tx, err := svc.DB.Begin()
+		if err != nil {
+			return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": err.Error()})
+		}
+		defer tx.Rollback()
+		var currentRaw []byte
+		if err := tx.QueryRow("SELECT settings FROM channels WHERE id = $1 AND company_id = $2 AND type = 'email' FOR UPDATE", channelID, companyID).Scan(&currentRaw); err != nil {
+			return c.Status(fiber.StatusNotFound).JSON(fiber.Map{"error": "Canal de e-mail não encontrado"})
+		}
+		current, _ := services.ParseEmailSettingsForHandler(currentRaw, svc.Config.JWTSecret)
 		settings := emailSettingsFromRequest(body, &current)
 		settingsJSON, _ := services.MarshalEmailSettings(settings, svc.Config.JWTSecret)
 
-		_, err = svc.DB.Exec(`
+		_, err = tx.Exec(`
 			UPDATE channels
 			SET name = $1, settings = $2, status = 'connected', updated_at = NOW()
 			WHERE id = $3 AND company_id = $4 AND type = 'email'
 		`, body.Name, settingsJSON, channelID, companyID)
+		if err == nil {
+			err = tx.Commit()
+		}
 		if err != nil {
 			return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": err.Error()})
 		}
@@ -115,17 +123,10 @@ func DeleteEmailChannel(svc *services.Container) fiber.Handler {
 		}
 
 		// Remove channel reference from related tables (don't delete the data)
-		if _, err := svc.DB.Exec("UPDATE conversations SET channel_id = NULL WHERE channel_id = $1 AND company_id = $2", channelID, companyID); err != nil {
-			log.Printf("[EMAIL_CHANNELS] failed to clear channel %s from conversations: %v", channelID, err)
-		}
-		if _, err := svc.DB.Exec("UPDATE whatsapp_instances SET channel_id = NULL WHERE channel_id = $1 AND company_id = $2", channelID, companyID); err != nil {
-			log.Printf("[EMAIL_CHANNELS] failed to clear channel %s from whatsapp_instances: %v", channelID, err)
-		}
-		if _, err := svc.DB.Exec("UPDATE bot_flows SET channel_id = NULL WHERE channel_id = $1 AND company_id = $2", channelID, companyID); err != nil {
-			log.Printf("[EMAIL_CHANNELS] failed to clear channel %s from bot_flows: %v", channelID, err)
-		}
-		if _, err := svc.DB.Exec("UPDATE call_queues SET channel_id = NULL WHERE channel_id = $1 AND company_id = $2", channelID, companyID); err != nil {
-			log.Printf("[EMAIL_CHANNELS] failed to clear channel %s from call_queues: %v", channelID, err)
+		for _, table := range []string{"conversations", "whatsapp_instances", "bot_flows", "campaigns", "widgets"} {
+			if _, err := svc.DB.Exec("UPDATE "+table+" SET channel_id = NULL WHERE channel_id = $1 AND company_id = $2", channelID, companyID); err != nil {
+				log.Printf("[EMAIL_CHANNELS] failed to clear channel %s from %s: %v", channelID, table, err)
+			}
 		}
 
 		// Delete the channel

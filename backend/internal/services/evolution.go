@@ -28,6 +28,10 @@ type EvolutionService struct {
 	client    *http.Client
 	botEngine *BotEngine
 	glpiFlow  *GLPIFlowEngine
+
+	senders         senderLocks
+	phoneReplyDelay time.Duration
+	photoSyncPause  time.Duration
 }
 
 var nonDigitPhoneChars = regexp.MustCompile(`\D+`)
@@ -139,6 +143,8 @@ func NewEvolutionService(cfg *config.Config, db *sql.DB, wsHub *websocket.Hub) *
 		client: &http.Client{
 			Timeout: 30 * time.Second,
 		},
+		phoneReplyDelay: defaultPhoneReplyDelay,
+		photoSyncPause:  500 * time.Millisecond,
 	}
 }
 
@@ -411,13 +417,14 @@ func (s *EvolutionService) GetMediaBase64(instanceName, messageID string) (strin
 	// Get the external message ID and contact phone from our database
 	var externalID string
 	var contactPhone string
+	var fromMe bool
 	err := s.db.QueryRow(`
-		SELECT m.external_id, co.phone
+		SELECT m.external_id, co.phone, m.sender_type <> 'contact'
 		FROM messages m
 		JOIN conversations c ON m.conversation_id = c.id
 		JOIN contacts co ON c.contact_id = co.id
 		WHERE m.id = $1
-	`, messageID).Scan(&externalID, &contactPhone)
+	`, messageID).Scan(&externalID, &contactPhone, &fromMe)
 	if err != nil || externalID == "" {
 		return "", "", fmt.Errorf("external message ID not found")
 	}
@@ -430,7 +437,7 @@ func (s *EvolutionService) GetMediaBase64(instanceName, messageID string) (strin
 			"key": map[string]interface{}{
 				"id":        externalID,
 				"remoteJid": remoteJid,
-				"fromMe":    false,
+				"fromMe":    fromMe,
 			},
 		},
 		"convertToMp4": false,
@@ -517,7 +524,14 @@ func (s *EvolutionService) downloadAndSaveIncomingMedia(msgID, instanceName, msg
 }
 
 // DisconnectInstance disconnects a WhatsApp instance
-func (s *EvolutionService) DisconnectInstance(instanceName string) error {
+func (s *EvolutionService) DisconnectInstance(instanceName string) (err error) {
+	// Whoever asked for it needs no "WhatsApp is down" alert.
+	s.db.Exec("UPDATE whatsapp_instances SET disconnected_alerted_at = NOW() WHERE instance_name = $1", instanceName)
+	defer func() {
+		if err != nil {
+			s.db.Exec("UPDATE whatsapp_instances SET disconnected_alerted_at = NULL WHERE instance_name = $1", instanceName)
+		}
+	}()
 	httpReq, err := http.NewRequest("DELETE", fmt.Sprintf("%s/instance/logout/%s", s.cfg.EvolutionAPIURL, instanceName), nil)
 	if err != nil {
 		return fmt.Errorf("failed to create request: %w", err)
@@ -868,7 +882,13 @@ func (s *EvolutionService) handleConnectionUpdate(instanceName string, event map
 		return
 	}
 
-	if _, err := s.db.Exec("UPDATE whatsapp_instances SET status = $1, updated_at = NOW() WHERE instance_name = $2", status, instanceName); err != nil {
+	var instanceID, companyID, channelID, previousStatus string
+	if err := s.db.QueryRow(`
+		UPDATE whatsapp_instances current SET status = $1, updated_at = NOW()
+		FROM (SELECT id, COALESCE(status, '') AS status FROM whatsapp_instances WHERE instance_name = $2 FOR UPDATE) previous
+		WHERE current.id = previous.id
+		RETURNING current.id, current.company_id, COALESCE(current.channel_id::text, ''), previous.status
+	`, status, instanceName).Scan(&instanceID, &companyID, &channelID, &previousStatus); err != nil {
 		log.Printf("[EVOLUTION] failed to update instance %s status: %v", instanceName, err)
 	}
 	if _, err := s.db.Exec("UPDATE channels SET status = $1, updated_at = NOW() WHERE id = (SELECT channel_id FROM whatsapp_instances WHERE instance_name = $2)", status, instanceName); err != nil {
@@ -887,9 +907,11 @@ func (s *EvolutionService) handleConnectionUpdate(instanceName string, event map
 		safe.Go("webhook-sync", func() { s.syncInstanceWebhook(instanceName) })
 	}
 
-	// Get company ID for WebSocket notification
-	var companyID string
-	s.db.QueryRow("SELECT company_id FROM whatsapp_instances WHERE instance_name = $1", instanceName).Scan(&companyID)
+	// The minute-by-minute check only notices a change of status, and by then
+	// it has already changed here.
+	if previousStatus == "connected" && status == "disconnected" {
+		s.createWhatsAppDownAlert(companyID, instanceID, channelID, instanceName, status)
+	}
 
 	if companyID != "" {
 		s.wsHub.BroadcastToCompany(companyID, "channel_status", map[string]string{
@@ -969,15 +991,6 @@ func (s *EvolutionService) handleMessageUpsert(instanceName string, event map[st
 		}
 	}
 
-	// Skip if message from us (already tracked)
-	if fromMe {
-		return
-	}
-	if s.isMessageAlreadyStored(instance.CompanyID, messageID) {
-		log.Printf("[WEBHOOK] Skipping already-stored message %s from instance %s", messageID, instanceName)
-		return
-	}
-
 	// Skip group messages (groups have @g.us in JID)
 	if strings.Contains(remoteJid, "@g.us") || strings.Contains(remoteJid, "@broadcast") {
 		log.Printf("[WEBHOOK] Skipping group/broadcast message from %s", remoteJid)
@@ -992,6 +1005,18 @@ func (s *EvolutionService) handleMessageUpsert(instanceName string, event map[st
 
 	// Extract message content
 	message, _ := data["message"].(map[string]interface{})
+	if fromMe {
+		if !strings.Contains(remoteJid, "@lid") {
+			s.handlePhoneReply(instance.CompanyID, instance.ChannelID, instanceName, phone, messageID, message)
+		}
+		return
+	}
+	// From here to the stored message, one at a time per customer.
+	defer s.senders.lock(instance.CompanyID, phone)()
+	if s.isMessageAlreadyStored(instance.CompanyID, messageID) {
+		log.Printf("[WEBHOOK] Skipping already-stored message %s from instance %s", messageID, instanceName)
+		return
+	}
 	msgType, content, mediaURL := extractMessageContent(message)
 	mediaFilename := extractMessageFilename(message, msgType)
 
@@ -1026,6 +1051,8 @@ func (s *EvolutionService) handleMessageUpsert(instanceName string, event map[st
 		return
 	}
 
+	s.importCampaignMessages(instance.CompanyID, contactID, conversationID)
+
 	log.Printf("[WEBHOOK] Incoming message for conversation %s from %s on %s: type=%s content=%q", conversationID, phone, instanceName, msgType, content)
 
 	// Save message
@@ -1054,10 +1081,7 @@ func (s *EvolutionService) handleMessageUpsert(instanceName string, event map[st
 	// empty preview, which the sidebar then rendered as "Sem mensagens"
 	// instead of indicating there's actually an audio/image/video/document
 	// waiting to be opened.
-	preview := truncatePreview(content, 100)
-	if preview == "" {
-		preview = mediaPreviewLabel(msgType)
-	}
+	preview := messagePreview(content, msgType)
 	if _, err := s.db.Exec(`
 		UPDATE conversations SET last_message_at = NOW(), last_message_preview = $1, unread_count = unread_count + 1, updated_at = NOW()
 		WHERE id = $2
@@ -1591,6 +1615,7 @@ func isEvolutionLogout(payload map[string]interface{}) bool {
 		strings.Contains(text, "logged_out") ||
 		strings.Contains(text, "logout") ||
 		strings.Contains(text, `"statuscode":401`) ||
+		strings.Contains(text, `"statusreason":401`) || // Evolution v2
 		strings.Contains(text, `"code":401`)
 }
 
@@ -1707,7 +1732,11 @@ func extractMessageContent(message map[string]interface{}) (msgType, content, me
 		return "audio", "", url
 	}
 
-	if video, ok := message["videoMessage"].(map[string]interface{}); ok {
+	video, ok := message["videoMessage"].(map[string]interface{})
+	if !ok {
+		video, ok = message["ptvMessage"].(map[string]interface{}) // the round ones
+	}
+	if ok {
 		caption, _ := video["caption"].(string)
 		url, _ := video["url"].(string)
 		if gifPlayback, _ := video["gifPlayback"].(bool); gifPlayback {
@@ -1717,9 +1746,8 @@ func extractMessageContent(message map[string]interface{}) (msgType, content, me
 	}
 
 	if doc, ok := message["documentMessage"].(map[string]interface{}); ok {
-		fileName, _ := doc["fileName"].(string)
 		url, _ := doc["url"].(string)
-		return "document", fileName, url
+		return "document", firstNonEmptyString(doc, "caption", "fileName"), url
 	}
 
 	if sticker, ok := message["stickerMessage"].(map[string]interface{}); ok {
@@ -1731,7 +1759,7 @@ func extractMessageContent(message map[string]interface{}) (msgType, content, me
 		return "sticker", "", url
 	}
 
-	return "text", "", ""
+	return "text", describeSpecialMessage(message), ""
 }
 
 // extractMessageFilename keeps a document's display name separate from its

@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/evocrm/backend/internal/safe"
 	"github.com/google/uuid"
 )
 
@@ -160,7 +161,7 @@ func (s *EvolutionService) SyncContacts(instanceName, companyID string) (int, er
 		existingID, found := FindContactIDByPhone(s.db, companyID, phone)
 		if found {
 			// Update name if it was just the phone
-			if _, updErr := s.db.Exec("UPDATE contacts SET name = CASE WHEN name = phone THEN $1 ELSE name END, updated_at = NOW() WHERE id = $2", name, existingID); updErr != nil {
+			if _, updErr := s.db.Exec("UPDATE contacts SET name = $1, updated_at = NOW() WHERE id = $2 AND name = phone AND name <> $1", name, existingID); updErr != nil {
 				log.Printf("[SYNC] Failed to update contact %s name: %v", existingID, updErr)
 			} else {
 				synced++
@@ -236,14 +237,14 @@ func (s *EvolutionService) SyncContactPhoto(instanceName, phone, contactID strin
 	localPath, err := s.downloadAndSaveAvatar(pictureURL, contactID)
 	if err != nil {
 		// Fallback: save the external URL
-		if _, dbErr := s.db.Exec("UPDATE contacts SET avatar_url = $1, updated_at = NOW() WHERE id = $2", pictureURL, contactID); dbErr != nil {
+		if _, dbErr := s.db.Exec("UPDATE contacts SET avatar_url = $1 WHERE id = $2", pictureURL, contactID); dbErr != nil {
 			log.Printf("[SYNC] Failed to save fallback avatar URL for contact %s: %v", contactID, dbErr)
 		}
 		return pictureURL, nil
 	}
 
 	// Save local path in database
-	if _, dbErr := s.db.Exec("UPDATE contacts SET avatar_url = $1, updated_at = NOW() WHERE id = $2", localPath, contactID); dbErr != nil {
+	if _, dbErr := s.db.Exec("UPDATE contacts SET avatar_url = $1 WHERE id = $2", localPath, contactID); dbErr != nil {
 		log.Printf("[SYNC] Failed to save local avatar path for contact %s: %v", contactID, dbErr)
 	}
 
@@ -294,22 +295,35 @@ func (s *EvolutionService) downloadAndSaveAvatar(imageURL, contactID string) (st
 
 // SyncAllContactPhotos syncs photos for all contacts of a company
 func (s *EvolutionService) SyncAllContactPhotos(instanceName, companyID string) {
-	// Sync contacts without photo OR with photo older than 24h
+	// The ones never looked up come first, then the longest unchecked, so the
+	// contacts without a photo do not hold the line forever.
 	rows, err := s.db.Query(`
-		SELECT id, phone FROM contacts 
-		WHERE company_id = $1 AND phone IS NOT NULL 
-		AND (avatar_url IS NULL OR updated_at < NOW() - INTERVAL '24 hours')
+		SELECT id, phone FROM contacts
+		WHERE company_id = $1 AND COALESCE(phone, '') <> ''
+		  AND (photo_checked_at IS NULL OR photo_checked_at < NOW() - INTERVAL '24 hours')
+		ORDER BY photo_checked_at NULLS FIRST, created_at DESC
 		LIMIT 100
 	`, companyID)
 	if err != nil {
+		log.Printf("[SYNC] failed to list contacts for the photo sync: %v", err)
 		return
 	}
-	defer rows.Close()
+	pending := [][2]string{}
+	for rows.Next() {
+		var item [2]string
+		if rows.Scan(&item[0], &item[1]) == nil {
+			pending = append(pending, item)
+		}
+	}
+	rows.Close()
 
 	count := 0
-	for rows.Next() {
-		var id, phone string
-		rows.Scan(&id, &phone)
+	for _, item := range pending {
+		id, phone := item[0], item[1]
+		if _, err := s.db.Exec("UPDATE contacts SET photo_checked_at = NOW() WHERE id = $1", id); err != nil {
+			log.Printf("[SYNC] failed to register the photo check of contact %s: %v", id, err)
+			return
+		}
 
 		_, err := s.SyncContactPhoto(instanceName, phone, id)
 		if err == nil {
@@ -317,10 +331,7 @@ func (s *EvolutionService) SyncAllContactPhotos(instanceName, companyID string) 
 		}
 
 		// Rate limit - don't hammer the API
-		time.Sleep(500 * time.Millisecond)
-		if count > 100 {
-			break
-		}
+		time.Sleep(s.photoSyncPause)
 	}
 
 	log.Printf("[SYNC] Synced %d contact photos for instance %s", count, instanceName)
@@ -333,7 +344,7 @@ func (s *EvolutionService) StartPeriodicPhotoSync() {
 		time.Sleep(2 * time.Minute)
 
 		for {
-			s.syncAllCompanyPhotos()
+			safe.Run("photo-sync", s.syncAllCompanyPhotos)
 			// Run every 6 hours
 			time.Sleep(6 * time.Hour)
 		}

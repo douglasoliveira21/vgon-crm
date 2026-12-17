@@ -14,7 +14,7 @@ func (s *EvolutionService) StartWhatsAppInstanceMonitor() {
 	ticker := time.NewTicker(1 * time.Minute)
 	go func() {
 		for range ticker.C {
-			s.monitorWhatsAppInstances()
+			safe.Run("instance-monitor", s.monitorWhatsAppInstances)
 		}
 	}()
 }

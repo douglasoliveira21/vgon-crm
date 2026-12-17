@@ -105,24 +105,23 @@ func main() {
 	svc.Email.StartPeriodicSync()
 	svc.Bot.StartClientInactivityMonitor()
 	go func() {
-		if err := handlers.PurgeExpiredTenants(db); err != nil {
-			log.Printf("Failed to purge expired tenants: %v", err)
-		}
-		ticker := time.NewTicker(time.Hour)
-		defer ticker.Stop()
-		for range ticker.C {
-			if err := handlers.PurgeExpiredTenants(db); err != nil {
-				log.Printf("Failed to purge expired tenants: %v", err)
-			}
+		for {
+			safe.Run("purge-tenants", func() {
+				if err := handlers.PurgeExpiredTenants(db); err != nil {
+					log.Printf("Failed to purge expired tenants: %v", err)
+				}
+			})
+			time.Sleep(time.Hour)
 		}
 	}()
 	go func() {
-		ticker := time.NewTicker(24 * time.Hour)
-		defer ticker.Stop()
-		for range ticker.C {
-			if err := handlers.ScheduleRetentionJobs(svc); err != nil {
-				log.Printf("Failed to schedule retention jobs: %v", err)
-			}
+		for {
+			time.Sleep(24 * time.Hour)
+			safe.Run("schedule-retention", func() {
+				if err := handlers.ScheduleRetentionJobs(svc); err != nil {
+					log.Printf("Failed to schedule retention jobs: %v", err)
+				}
+			})
 		}
 	}()
 

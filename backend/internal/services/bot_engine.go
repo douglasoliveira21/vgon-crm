@@ -10,6 +10,7 @@ import (
 	"log"
 	"math"
 	"net/http"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -292,15 +293,13 @@ func appendOptionsToMessage(message string, options []string) string {
 
 func secondsUntilBusinessHours(startTime, endTime string) float64 {
 	now := businessNow()
+	if withinHours(now, startTime, endTime) {
+		return 1
+	}
 	startHour, startMinute := parseClock(startTime, 8, 0)
-	endHour, endMinute := parseClock(endTime, 18, 0)
 	start := time.Date(now.Year(), now.Month(), now.Day(), startHour, startMinute, 0, 0, now.Location())
-	end := time.Date(now.Year(), now.Month(), now.Day(), endHour, endMinute, 0, 0, now.Location())
 	if now.Before(start) {
 		return start.Sub(now).Seconds()
-	}
-	if now.Before(end) {
-		return 1
 	}
 	next := start.Add(24 * time.Hour)
 	return next.Sub(now).Seconds()
@@ -322,12 +321,20 @@ func parseClock(value string, defaultHour, defaultMinute int) (int, int) {
 }
 
 func isWithinBusinessHours(startTime, endTime string) bool {
-	now := businessNow()
+	return withinHours(businessNow(), startTime, endTime)
+}
+
+// withinHours accepts shifts that cross midnight, such as 22:00 to 06:00. The
+// same time twice means open around the clock.
+func withinHours(now time.Time, startTime, endTime string) bool {
 	startHour, startMinute := parseClock(startTime, 8, 0)
 	endHour, endMinute := parseClock(endTime, 18, 0)
-	start := time.Date(now.Year(), now.Month(), now.Day(), startHour, startMinute, 0, 0, now.Location())
-	end := time.Date(now.Year(), now.Month(), now.Day(), endHour, endMinute, 0, 0, now.Location())
-	return !now.Before(start) && now.Before(end)
+	start, end := startHour*60+startMinute, endHour*60+endMinute
+	minute := now.Hour()*60 + now.Minute()
+	if start < end {
+		return minute >= start && minute < end
+	}
+	return minute >= start || minute < end
 }
 
 func normalizeTriggerType(triggerType string) string {
@@ -801,7 +808,7 @@ func (e *BotEngine) TriggerBot(companyID, conversationID, contactID, channelID, 
 		case "new_conversation", "trigger_new_conversation":
 			// Check if this is the first message in conversation
 			var msgCount int
-			e.db.QueryRow("SELECT COUNT(*) FROM messages WHERE conversation_id = $1", conversationID).Scan(&msgCount)
+			e.db.QueryRow("SELECT COUNT(*) FROM messages WHERE conversation_id = $1 AND metadata ->> 'campaign_id' IS NULL", conversationID).Scan(&msgCount)
 			shouldTrigger = msgCount <= 1
 
 		case "keyword", "trigger_keyword":
@@ -830,7 +837,7 @@ func (e *BotEngine) TriggerBot(companyID, conversationID, contactID, channelID, 
 		}
 
 		if shouldTrigger {
-			if !e.reserveExecution(flowID, conversationID, contactID) {
+			if !e.reserveExecution(flowID, conversationID, contactID, false) {
 				continue
 			}
 
@@ -859,9 +866,9 @@ func (e *BotEngine) TriggerConversationClosed(companyID, conversationID string) 
 func (e *BotEngine) StartClientInactivityMonitor() {
 	ticker := time.NewTicker(1 * time.Minute)
 	go func() {
-		e.TriggerClientInactivityFlows()
+		safe.Run("client-inactivity", e.TriggerClientInactivityFlows)
 		for range ticker.C {
-			e.TriggerClientInactivityFlows()
+			safe.Run("client-inactivity", e.TriggerClientInactivityFlows)
 		}
 	}()
 }
@@ -918,7 +925,7 @@ func (e *BotEngine) TriggerClientInactivityFlows() {
 		}
 
 		for _, conv := range conversations {
-			if !e.reserveExecution(flowID, conv.conversationID, conv.contactID) {
+			if !e.reserveExecution(flowID, conv.conversationID, conv.contactID, true) {
 				continue
 			}
 			log.Printf("[BOT] Triggering client inactivity flow %s priority %d for conversation %s", flowID, priority, conv.conversationID)
@@ -956,6 +963,7 @@ func (e *BotEngine) findClientInactiveConversations(companyID, flowID, channelID
 			WHERE m.conversation_id = c.id
 				AND m.company_id = c.company_id
 				AND COALESCE(m.is_private, false) = false
+				AND m.metadata ->> 'campaign_id' IS NULL
 				AND (m.sender_type = 'contact' OR COALESCE(m.status, '') NOT IN ('failed', 'error', 'pending', 'sending'))
 			ORDER BY m.created_at DESC
 			LIMIT 1
@@ -980,7 +988,11 @@ func (e *BotEngine) findClientInactiveConversations(companyID, flowID, channelID
 				FROM bot_executions be
 				WHERE be.flow_id = $4
 					AND be.conversation_id = c.id
-					AND be.started_at >= last_message.created_at
+					-- Once per silence: the reminder it sends is not a new message.
+					AND be.started_at >= COALESCE((
+						SELECT MAX(m.created_at) FROM messages m
+						WHERE m.conversation_id = c.id AND m.sender_type <> 'bot' AND COALESCE(m.is_private, false) = false
+					), '-infinity')
 			)
 		ORDER BY last_message.created_at ASC
 		LIMIT 50
@@ -1004,7 +1016,12 @@ func (e *BotEngine) findClientInactiveConversations(companyID, flowID, channelID
 func (e *BotEngine) conversationHasHumanOwner(companyID, conversationID string) bool {
 	var hasOwner bool
 	err := e.db.QueryRow(`
-		SELECT assigned_to IS NOT NULL OR team_id IS NOT NULL
+		SELECT assigned_to IS NOT NULL OR team_id IS NOT NULL OR EXISTS (
+			-- Someone is answering from the phone.
+			SELECT 1 FROM messages m
+			WHERE m.conversation_id = conversations.id AND m.sender_type = 'user'
+			  AND m.metadata ->> 'from_phone' = 'true' AND m.created_at > NOW() - INTERVAL '24 hours'
+		)
 		FROM conversations
 		WHERE id = $1 AND company_id = $2 AND status != 'resolved'
 	`, conversationID, companyID).Scan(&hasOwner)
@@ -1173,7 +1190,7 @@ func (e *BotEngine) runFlow(payload botFlowJobPayload) {
 	}
 
 	// Mark execution as completed
-	e.db.Exec("UPDATE bot_executions SET status = 'completed', completed_at = NOW() WHERE id = $1", execID)
+	e.db.Exec("UPDATE bot_executions SET status = 'completed', completed_at = NOW() WHERE id = $1 AND status = 'running'", execID)
 	e.recordExecutionEvent(execID, "", "execution_finished", "completed", nil)
 	log.Printf("[BOT] Flow %s completed for conversation %s", flowID, conversationID)
 }
@@ -1376,7 +1393,7 @@ func (e *BotEngine) markExecutionWaiting(execID, nodeID string) {
 				jsonb_set(COALESCE(context, '{}'::jsonb), '{waiting_node_id}', to_jsonb($1::text), true),
 				'{current_node_id}', to_jsonb($1::text), true
 			)
-		WHERE id = $2
+		WHERE id = $2 AND status = 'running' -- an attendant may have taken over meanwhile
 	`, nodeID, execID)
 	if err != nil {
 		log.Printf("[BOT] Failed to mark execution %s waiting at node %s: %v", execID, nodeID, err)
@@ -1397,13 +1414,17 @@ func (e *BotEngine) markExecutionExternalWait(execID, nodeID string) {
 				jsonb_set(COALESCE(context, '{}'::jsonb), '{external_node_id}', to_jsonb($1::text), true),
 				'{current_node_id}', to_jsonb($1::text), true
 			)
-		WHERE id = $2
+		WHERE id = $2 AND status = 'running' -- an attendant may have taken over meanwhile
 	`, nodeID, execID)
 	if err != nil {
 		log.Printf("[BOT] Failed to mark execution %s external_wait at node %s: %v", execID, nodeID, err)
 		return
 	}
 	rowsAffected, _ := result.RowsAffected()
+	if rowsAffected == 0 {
+		// Taken over by an attendant while the question was being sent.
+		e.db.Exec("DELETE FROM glpi_flow_states WHERE conversation_id = (SELECT conversation_id FROM bot_executions WHERE id = $1)", execID)
+	}
 	log.Printf("[BOT] Marked execution %s external_wait at node %s (%d rows)", execID, nodeID, rowsAffected)
 }
 
@@ -1457,7 +1478,7 @@ func (e *BotEngine) ResumeAfterExternalNode(companyID, conversationID, contactID
 		return
 	}
 
-	_, err = e.db.Exec(`
+	resumed, err := e.db.Exec(`
 		UPDATE bot_executions
 		SET status = 'running',
 			context = jsonb_set(
@@ -1467,10 +1488,13 @@ func (e *BotEngine) ResumeAfterExternalNode(companyID, conversationID, contactID
 				),
 				'{current_node_id}', to_jsonb($2::text), true
 			)
-		WHERE id = $3
+		WHERE id = $3 AND status = 'external_wait'
 	`, resultMessage, nextID, execID)
 	if err != nil {
 		log.Printf("[BOT] Failed to resume external_wait execution %s: %v", execID, err)
+		return
+	}
+	if affected, _ := resumed.RowsAffected(); affected == 0 {
 		return
 	}
 
@@ -1522,7 +1546,11 @@ func (e *BotEngine) resolveConversationInstance(companyID, conversationID, fallb
 	return fallback
 }
 
-func (e *BotEngine) reserveExecution(flowID, conversationID, contactID string) bool {
+// reserveExecution refuses a second flow in a conversation that already has one.
+// besideWaiting lets it start beside a flow that is only waiting for the
+// customer: the inactivity flows exist for just that moment, and the menu must
+// still work if the customer answers after the reminder.
+func (e *BotEngine) reserveExecution(flowID, conversationID, contactID string, besideWaiting bool) bool {
 	tx, err := e.db.Begin()
 	if err != nil {
 		log.Printf("[BOT] Failed to start execution transaction: %v", err)
@@ -1540,8 +1568,14 @@ func (e *BotEngine) reserveExecution(flowID, conversationID, contactID string) b
 	if err := tx.QueryRow(`
 		SELECT COUNT(*)
 		FROM bot_executions
-		WHERE conversation_id = $1 AND status IN ('running', 'waiting')
-	`, conversationID).Scan(&execCount); err != nil {
+		WHERE conversation_id = $1 AND (
+			status = 'running'
+			OR (NOT $2 AND status = 'waiting')
+			OR (NOT $2 AND status = 'external_wait' AND EXISTS (
+				SELECT 1 FROM glpi_flow_states state WHERE state.conversation_id = $1
+			))
+		)
+	`, conversationID, besideWaiting).Scan(&execCount); err != nil {
 		log.Printf("[BOT] Failed to check running executions: %v", err)
 		return false
 	}
@@ -2093,7 +2127,7 @@ func (e *BotEngine) nodeAddTag(node BotNode, companyID, contactID string) error 
 
 	// Find or create tag
 	var tagID string
-	err := e.db.QueryRow("SELECT id FROM tags WHERE company_id = $1 AND name = $2", companyID, tagName).Scan(&tagID)
+	err := e.db.QueryRow("SELECT id FROM tags WHERE company_id = $1 AND LOWER(name) = LOWER($2) ORDER BY name = $2 DESC LIMIT 1", companyID, tagName).Scan(&tagID)
 	if err != nil {
 		tagID = uuid.New().String()
 		e.db.Exec("INSERT INTO tags (id, company_id, name) VALUES ($1, $2, $3)", tagID, companyID, tagName)
@@ -2206,13 +2240,51 @@ func (e *BotEngine) nodeAssignAgent(node BotNode, companyID, conversationID stri
 	return nil
 }
 
+var typedPhonePattern = regexp.MustCompile(`\+?\(?\d[\d\s().-]{8,}\d`)
+
+// contactFieldValue takes the phone or the e-mail out of a sentence such as
+// "meu número é (11) 98765-4321" and keeps the rest within the column's size.
+// Empty means the answer does not hold one.
+func contactFieldValue(field, value string) string {
+	value = strings.TrimSpace(value)
+	limit := 255
+	switch field {
+	case "phone":
+		phone := NormalizeEvolutionPhone(typedPhonePattern.FindString(value))
+		if !ValidPhone(phone) {
+			return ""
+		}
+		return phone
+	case "email":
+		email, _ := emailAnswer(value)
+		return email
+	case "notes":
+		return value
+	case "state", "origin":
+		limit = 100
+	}
+	if runes := []rune(value); len(runes) > limit {
+		return string(runes[:limit])
+	}
+	return value
+}
+
 func (e *BotEngine) nodeUpdateContact(node BotNode, companyID, conversationID, contactID, phone string) error {
 	field, _ := node.Data["contact_field"].(string)
 	value, _ := node.Data["contact_value"].(string)
 	field = safeContactField(field)
 	value = e.replaceVariables(value, companyID, conversationID, phone)
-	if value == "" {
-		return nil
+	typed := value
+	if value = contactFieldValue(field, value); value == "" {
+		if strings.TrimSpace(typed) == "" {
+			return nil
+		}
+		return e.addBotExecutionNote(companyID, conversationID, fmt.Sprintf("O robô não atualizou o cadastro: %q não parece ser um dado válido para o campo.", truncatePreview(typed, 100)))
+	}
+	if field == "phone" {
+		if other, found := FindContactIDByPhone(e.db, companyID, value); found && other != contactID {
+			return e.addBotExecutionNote(companyID, conversationID, "O robô não atualizou o telefone: "+value+" já é de outro contato.")
+		}
 	}
 
 	_, err := e.db.Exec(fmt.Sprintf(`

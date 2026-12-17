@@ -3,6 +3,7 @@ package handlers
 import (
 	"crypto/hmac"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -41,8 +42,14 @@ func StartEmailOAuth(svc *services.Container) fiber.Handler {
 		companyID := c.Locals("company_id").(string)
 		userID := c.Locals("user_id").(string)
 
+		// With the limit reached it is still possible to reconnect an account;
+		// which one it is, only the callback knows.
 		if err := services.CheckChannelLimit(svc.DB, companyID); err != nil {
-			return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": err.Error()})
+			var reconnectable bool
+			_ = svc.DB.QueryRow(`SELECT EXISTS (SELECT 1 FROM channels WHERE company_id = $1 AND type = 'email' AND settings ->> 'provider' = $2)`, companyID, provider).Scan(&reconnectable)
+			if !reconnectable {
+				return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": err.Error()})
+			}
 		}
 		redirectURI := emailOAuthRedirectURI(svc, provider)
 		state, err := signEmailOAuthState(svc.Config.JWTSecret, emailOAuthState{
@@ -77,9 +84,6 @@ func EmailOAuthCallback(svc *services.Container) fiber.Handler {
 			return c.Status(fiber.StatusBadRequest).SendString("Estado OAuth inválido ou expirado")
 		}
 
-		if err := services.CheckChannelLimit(svc.DB, state.CompanyID); err != nil {
-			return c.Status(fiber.StatusBadRequest).SendString(err.Error())
-		}
 		redirectURI := emailOAuthRedirectURI(svc, provider)
 		token, err := exchangeEmailOAuthCode(svc, provider, code, redirectURI)
 		if err != nil {
@@ -91,38 +95,73 @@ func EmailOAuthCallback(svc *services.Container) fiber.Handler {
 			return c.Status(fiber.StatusBadRequest).SendString(err.Error())
 		}
 
-		channelID := uuid.New().String()
-		name := "Gmail"
-		if provider == "outlook" {
-			name = "Outlook"
-		}
-		if emailAddress != "" {
-			name += " - " + emailAddress
-		}
-		settings := services.EmailChannelSettings{
-			Provider:     provider,
-			Username:     emailAddress,
-			EmailAddress: emailAddress,
-			Mailbox:      "INBOX",
-			UseTLS:       true,
-			MaxImport:    100,
-			AccessToken:  token.AccessToken,
-			RefreshToken: token.RefreshToken,
-			TokenExpiry:  time.Now().Add(time.Duration(token.ExpiresIn) * time.Second),
-		}
-		settingsJSON, _ := services.MarshalEmailSettings(settings, svc.Config.JWTSecret)
-		_, err = svc.DB.Exec(`
-			INSERT INTO channels (id, company_id, name, type, status, settings, is_active)
-			VALUES ($1, $2, $3, 'email', 'connected', $4, true)
-		`, channelID, state.CompanyID, name, settingsJSON)
+		channelID, err := saveOAuthChannel(svc, state.CompanyID, provider, emailAddress, token)
 		if err != nil {
-			return c.Status(fiber.StatusInternalServerError).SendString(err.Error())
+			return c.Status(fiber.StatusBadRequest).SendString(err.Error())
 		}
 
 		_, _ = svc.Email.SyncChannel(state.CompanyID, channelID)
 		redirect := strings.TrimRight(svc.Config.FrontendURL, "/") + "/channels?tab=email"
 		return c.Redirect(redirect, fiber.StatusFound)
 	}
+}
+
+// saveOAuthChannel renews the channel this account already has, or creates one.
+// Reconnecting used to add a second channel, and every e-mail came in twice.
+func saveOAuthChannel(svc *services.Container, companyID, provider, emailAddress string, token oauthTokenResponse) (string, error) {
+	settings := services.EmailChannelSettings{
+		Provider:     provider,
+		Username:     emailAddress,
+		EmailAddress: emailAddress,
+		Mailbox:      "INBOX",
+		UseTLS:       true,
+		MaxImport:    100,
+	}
+	var channelID string
+	var raw []byte
+	err := svc.DB.QueryRow(`
+		SELECT id, settings FROM channels
+		WHERE company_id = $1 AND type = 'email' AND settings ->> 'provider' = $2
+		  AND LOWER(settings ->> 'email_address') = LOWER($3)
+		ORDER BY COALESCE(is_active, true) DESC, created_at LIMIT 1
+	`, companyID, provider, emailAddress).Scan(&channelID, &raw)
+	if err == nil {
+		if stored, err := services.ParseEmailSettingsForHandler(raw, svc.Config.JWTSecret); err == nil {
+			settings = stored
+		}
+	} else if err != sql.ErrNoRows {
+		return "", err
+	} else if err := services.CheckChannelLimit(svc.DB, companyID); err != nil {
+		return "", err
+	}
+
+	settings.AccessToken = token.AccessToken
+	if token.RefreshToken != "" {
+		settings.RefreshToken = token.RefreshToken
+	}
+	settings.TokenExpiry = time.Now().Add(time.Duration(token.ExpiresIn) * time.Second)
+	settingsJSON, err := services.MarshalEmailSettings(settings, svc.Config.JWTSecret)
+	if err != nil {
+		return "", err
+	}
+	if channelID != "" {
+		_, err = svc.DB.Exec(`UPDATE channels SET settings = $1, status = 'connected', is_active = true, updated_at = NOW() WHERE id = $2`, settingsJSON, channelID)
+		return channelID, err
+	}
+
+	name := "Gmail"
+	if provider == "outlook" {
+		name = "Outlook"
+	}
+	if emailAddress != "" {
+		name += " - " + emailAddress
+	}
+	channelID = uuid.New().String()
+	_, err = svc.DB.Exec(`
+		INSERT INTO channels (id, company_id, name, type, status, settings, is_active)
+		VALUES ($1, $2, $3, 'email', 'connected', $4, true)
+	`, channelID, companyID, name, settingsJSON)
+	return channelID, err
 }
 
 func buildEmailOAuthURL(svc *services.Container, provider, redirectURI, state string) (string, error) {

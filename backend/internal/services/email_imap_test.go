@@ -45,7 +45,7 @@ func fakeIMAP(t *testing.T, last int) EmailChannelSettings {
 					} else if at := strings.Index(line, "UID FETCH "); at >= 0 {
 						fmt.Sscanf(line[at:], "UID FETCH %d", &uid)
 						body := fmt.Sprintf("From: C <c%d@x.test>\r\nSubject: S\r\n\r\noi", uid)
-						fmt.Fprintf(conn, "* 1 FETCH (RFC822 {%d}\r\n%s)\r\n", len(body), body)
+						fmt.Fprintf(conn, "* 1 FETCH (BODY[] {%d}\r\n%s)\r\n", len(body), body)
 					}
 					fmt.Fprintf(conn, "%s OK\r\n", tag)
 				}
@@ -81,7 +81,7 @@ func TestIMAPBacklogIsNotSkipped(t *testing.T) {
 
 func TestIMAPHugeMessageIsCut(t *testing.T) {
 	size := maxIMAPLiteral + 1000
-	input := fmt.Sprintf("* 1 FETCH (RFC822 {%d}\r\n%s)\r\na1 OK\r\n", size, strings.Repeat("x", size))
+	input := fmt.Sprintf("* 1 FETCH (BODY[] {%d}\r\n%s)\r\na1 OK\r\n", size, strings.Repeat("x", size))
 	_, literals, err := readIMAPResponseWithLiterals(bufio.NewReader(strings.NewReader(input)), "a1")
 	if err != nil || len(literals) != 1 || len(literals[0]) != maxIMAPLiteral {
 		t.Fatalf("%v, %d literals", err, len(literals))

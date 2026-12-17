@@ -74,6 +74,7 @@ interface Conversation {
   assigned_to?: string
   assigned_to_name?: string
   channel_name?: string
+  channel_type?: string
   team_id?: string
   team_name?: string
   created_at: string
@@ -1464,8 +1465,8 @@ export default function ConversationsPage() {
       setSelectedConv({ ...selectedConv, status: 'open' })
       setShowResolvedScreen(false)
       fetchConversations()
-    } catch {
-      toast.error('Erro ao reabrir')
+    } catch (error: any) {
+      toast.error(error?.response?.data?.error || 'Erro ao reabrir')
     }
   }
 
@@ -1615,6 +1616,10 @@ export default function ConversationsPage() {
   // Send file from paste/drop - show preview first
   const sendFileToChat = (file: File) => {
     if (!selectedConv) return
+    if (selectedConv.channel_type === 'email') {
+      toast.error('Conversas de e-mail aceitam apenas texto')
+      return
+    }
     if (file.size > MAX_UPLOAD_BYTES) {
       toast.error(`Arquivo maior que o limite de ${MAX_UPLOAD_BYTES / 1024 / 1024} MB`)
       return
@@ -2314,7 +2319,7 @@ export default function ConversationsPage() {
                     </div>
                   )}
 
-				  {msg.content && msg.message_type !== 'audio' && msg.message_type !== 'document' && (
+				  {msg.content && msg.message_type !== 'audio' && (msg.message_type !== 'document' || (!!msg.media_filename && msg.content !== msg.media_filename)) && (
                     <p className="text-sm whitespace-pre-wrap break-words">
                       <MessageText content={msg.content} isOwn={msg.sender_type === 'user'} />
                     </p>
@@ -2426,8 +2431,8 @@ export default function ConversationsPage() {
               </div>
             ) : (
               <form onSubmit={sendMessage} className="flex items-end gap-2 sm:gap-3">
-                {/* Attach */}
-                <div className="relative">
+                {/* Attach: e-mail conversations only send text */}
+                {selectedConv.channel_type !== 'email' && <div className="relative">
                   <button
                     type="button"
                     onClick={() => setShowAttachMenu(!showAttachMenu)}
@@ -2455,7 +2460,7 @@ export default function ConversationsPage() {
                       </label>
                     </div>
                   )}
-                </div>
+                </div>}
 
                 {/* Internal note */}
                 <button
@@ -2610,14 +2615,14 @@ export default function ConversationsPage() {
                 </div>
 
                 {/* Mic */}
-                <button
+                {selectedConv.channel_type !== 'email' && <button
                   type="button"
                   onClick={startRecording}
                   className="p-2 text-gray-400 hover:text-red-500 rounded-lg hover:bg-red-50"
                   title="Gravar áudio"
                 >
                   <Mic size={20} />
-                </button>
+                </button>}
 
                 {/* Send */}
                 <button

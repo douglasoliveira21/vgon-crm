@@ -151,7 +151,7 @@ func TestSaveEmailNotifiesAndReopens(t *testing.T) {
 
 func TestRawEmailHeaders(t *testing.T) {
 	reply := buildRawEmail("a@x.y", "b@x.y\r\nBcc: z@x.y", "Olá", "corpo", "id1@cliente")
-	for _, want := range []string{"Date: ", "@x.y>\r\nIn-Reply-To: <id1@cliente>\r\nReferences: <id1@cliente>\r\nFrom: a@x.y\r\n", "\r\n\r\ncorpo"} {
+	for _, want := range []string{"Date: ", "@x.y>\r\nIn-Reply-To: <id1@cliente>\r\nReferences: <id1@cliente>\r\nFrom: a@x.y\r\n", "\r\n\r\nY29ycG8=\r\n"} {
 		if !strings.Contains(reply, want) {
 			t.Fatalf("missing %q in %q", want, reply)
 		}

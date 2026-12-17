@@ -204,8 +204,7 @@ func GetContacts(svc *services.Container) fiber.Handler {
 	return func(c *fiber.Ctx) error {
 		companyID := c.Locals("company_id").(string)
 		search := c.Query("search")
-		limit := c.QueryInt("limit", 50)
-		offset := c.QueryInt("offset", 0)
+		limit, offset := pageLimits(c)
 		blocked := c.QueryBool("blocked", false)
 
 		contacts, total, err := svc.Contact.GetContacts(companyID, search, limit, offset, blocked)

@@ -61,7 +61,7 @@ func (e *BotEngine) startFlowsFor(companyID, conversationID string, triggerTypes
 		if err != nil || len(nodes) == 0 || (matches != nil && !matches(nodes)) {
 			continue
 		}
-		if !e.reserveExecution(flowID, conversationID, contactID) {
+		if !e.reserveExecution(flowID, conversationID, contactID, false) {
 			continue
 		}
 		log.Printf("[BOT] Triggering flow %s (%s) for conversation %s", flowID, triggerType, conversationID)

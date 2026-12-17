@@ -151,6 +151,7 @@ func (s *EmailService) SyncChannel(companyID, channelID string) (int, error) {
 		return 0, err
 	}
 
+	started := settings
 	var emails []fetchedEmail
 	var lastUID uint32
 	var fetchErr error
@@ -194,21 +195,11 @@ func (s *EmailService) SyncChannel(companyID, channelID string) (int, error) {
 		}
 	}
 
-	if lastUID > settings.LastUID {
-		settings.LastUID = lastUID
-	}
-	updatedSettings, _ := MarshalEmailSettings(settings, s.cfg.JWTSecret)
 	newStatus := "connected"
 	if fetchErr != nil {
 		newStatus = "error"
 	}
-	if _, dbErr := s.db.Exec(`
-		UPDATE channels
-		SET settings = $1, status = $2, updated_at = NOW()
-		WHERE id = $3 AND company_id = $4
-	`, updatedSettings, newStatus, channelID, companyID); dbErr != nil {
-		log.Printf("[EMAIL] failed to update channel %s settings/status: %v", channelID, dbErr)
-	}
+	s.saveProgress(companyID, channelID, started, settings, lastUID, newStatus)
 
 	if fetchErr != nil {
 		return imported, fetchErr
@@ -234,7 +225,7 @@ func (s *EmailService) SendReply(companyID, conversationID, content string) (str
 	}
 
 	var externalID string
-	previousToken := target.Settings.AccessToken
+	before := target.Settings
 	switch target.Settings.Provider {
 	case "gmail":
 		externalID, err = s.sendGmailReply(&target.Settings, target.ContactEmail, subject, content, target.ReplyTo)
@@ -243,26 +234,69 @@ func (s *EmailService) SendReply(companyID, conversationID, content string) (str
 	default:
 		externalID, err = sendSMTPReply(target.Settings, target.ContactEmail, subject, content, target.ReplyTo)
 	}
-	s.saveRefreshedToken(companyID, target.ChannelID, previousToken, target.Settings)
+	s.saveRefreshedToken(companyID, target.ChannelID, before, target.Settings)
 	if err != nil {
 		return "", err
 	}
 	return externalID, nil
 }
 
-// saveRefreshedToken stores a renewed OAuth token even when the send that
-// renewed it failed: the provider may already have dropped the old one. Nothing
-// is written otherwise, so a reply cannot undo the progress of a running sync.
-func (s *EmailService) saveRefreshedToken(companyID, channelID, previousToken string, settings EmailChannelSettings) {
-	if settings.AccessToken == previousToken {
-		return
-	}
-	updatedSettings, err := MarshalEmailSettings(settings, s.cfg.JWTSecret)
-	if err == nil {
-		_, err = s.db.Exec("UPDATE channels SET settings = $1, updated_at = NOW() WHERE id = $2 AND company_id = $3", updatedSettings, channelID, companyID)
-	}
+// saveProgress stores only what a sync or a send found out: the last e-mail
+// read and the renewed token. The channel is read again, because someone may
+// have saved new settings meanwhile; what belongs to another account is dropped.
+func (s *EmailService) saveProgress(companyID, channelID string, before, after EmailChannelSettings, lastUID uint32, status string) {
+	err := func() error {
+		tx, err := s.db.Begin()
+		if err != nil {
+			return err
+		}
+		defer tx.Rollback()
+		var raw []byte
+		if err := tx.QueryRow("SELECT settings FROM channels WHERE id = $1 AND company_id = $2 FOR UPDATE", channelID, companyID).Scan(&raw); err != nil {
+			return err
+		}
+		current, err := parseEmailSettings(raw, s.cfg.JWTSecret)
+		if err != nil {
+			return err
+		}
+		if !sameMailbox(current, before) {
+			return nil
+		}
+		if lastUID > current.LastUID {
+			current.LastUID = lastUID
+		}
+		if after.AccessToken != before.AccessToken && current.RefreshToken == before.RefreshToken {
+			current.AccessToken, current.RefreshToken, current.TokenExpiry = after.AccessToken, after.RefreshToken, after.TokenExpiry
+		}
+		if current.Password != before.Password {
+			status = "" // the result says nothing about the new password
+		}
+		updated, err := MarshalEmailSettings(current, s.cfg.JWTSecret)
+		if err != nil {
+			return err
+		}
+		if _, err := tx.Exec(`
+			UPDATE channels SET settings = $1, status = COALESCE(NULLIF($2, ''), status), updated_at = NOW()
+			WHERE id = $3 AND company_id = $4
+		`, updated, status, channelID, companyID); err != nil {
+			return err
+		}
+		return tx.Commit()
+	}()
 	if err != nil {
-		log.Printf("[EMAIL] failed to save the renewed token of channel %s: %v", channelID, err)
+		log.Printf("[EMAIL] failed to save the progress of channel %s: %v", channelID, err)
+	}
+}
+
+func sameMailbox(a, b EmailChannelSettings) bool {
+	return a.Provider == b.Provider && a.IMAPHost == b.IMAPHost && a.Username == b.Username && a.Mailbox == b.Mailbox
+}
+
+// saveRefreshedToken stores a renewed OAuth token even when the send that
+// renewed it failed: the provider may already have dropped the old one.
+func (s *EmailService) saveRefreshedToken(companyID, channelID string, before, after EmailChannelSettings) {
+	if after.AccessToken != before.AccessToken {
+		s.saveProgress(companyID, channelID, before, after, 0, "")
 	}
 }
 
@@ -305,7 +339,7 @@ func (s *EmailService) SendMarketingEmail(companyID, channelID, to, subject, con
 	}
 
 	var externalID string
-	previousToken := settings.AccessToken
+	before := settings
 	switch settings.Provider {
 	case "gmail":
 		externalID, err = s.sendGmailReply(&settings, to, subject, content, "")
@@ -314,7 +348,7 @@ func (s *EmailService) SendMarketingEmail(companyID, channelID, to, subject, con
 	default:
 		externalID, err = sendSMTPReply(settings, to, subject, content, "")
 	}
-	s.saveRefreshedToken(companyID, channelID, previousToken, settings)
+	s.saveRefreshedToken(companyID, channelID, before, settings)
 	if err != nil {
 		return "", err
 	}
@@ -490,43 +524,76 @@ func sendSMTPReply(settings EmailChannelSettings, to, subject, body, replyTo str
 	message := []byte(buildRawEmail(from, to, subject, body, replyTo))
 	auth := smtp.PlainAuth("", username, password, host)
 
-	if settings.SMTPUseTLS && port == 465 {
-		conn, err := tls.Dial("tcp", address, &tls.Config{ServerName: host, MinVersion: tls.VersionTLS12})
-		if err != nil {
-			return "", err
-		}
-		defer conn.Close()
-		client, err := smtp.NewClient(conn, host)
-		if err != nil {
-			return "", err
-		}
-		defer client.Quit()
-		if err := client.Auth(auth); err != nil {
-			return "", err
-		}
-		if err := client.Mail(from); err != nil {
-			return "", err
-		}
-		if err := client.Rcpt(to); err != nil {
-			return "", err
-		}
-		writer, err := client.Data()
-		if err != nil {
-			return "", err
-		}
-		if _, err := writer.Write(message); err != nil {
-			return "", err
-		}
-		if err := writer.Close(); err != nil {
-			return "", err
-		}
-		return "smtp:sent:" + uuid.New().String(), nil
-	}
-
-	if err := smtp.SendMail(address, auth, from, []string{to}, message); err != nil {
+	if err := deliverSMTP(address, host, auth, from, to, message, settings.SMTPUseTLS && port == 465); err != nil {
 		return "", err
 	}
 	return "smtp:sent:" + uuid.New().String(), nil
+}
+
+// deliverSMTP is smtp.SendMail with a time limit: a server that accepted the
+// connection and went quiet used to hold the attendant's screen and, in a
+// campaign, every e-mail after that one.
+func deliverSMTP(address, host string, auth smtp.Auth, from, to string, message []byte, implicitTLS bool) error {
+	conn, err := net.DialTimeout("tcp", address, smtpTimeout/3)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	if err := conn.SetDeadline(time.Now().Add(smtpTimeout)); err != nil {
+		return err
+	}
+	tlsConfig := &tls.Config{ServerName: host, MinVersion: tls.VersionTLS12}
+	if implicitTLS {
+		conn = tls.Client(conn, tlsConfig)
+	}
+	client, err := smtp.NewClient(conn, host)
+	if err != nil {
+		return err
+	}
+	defer client.Close()
+	if !implicitTLS {
+		if ok, _ := client.Extension("STARTTLS"); ok {
+			if err := client.StartTLS(tlsConfig); err != nil {
+				return err
+			}
+		}
+	}
+	if err := client.Auth(auth); err != nil {
+		return err
+	}
+	if err := client.Mail(from); err != nil {
+		return err
+	}
+	if err := client.Rcpt(to); err != nil {
+		return err
+	}
+	writer, err := client.Data()
+	if err != nil {
+		return err
+	}
+	if _, err := writer.Write(message); err != nil {
+		return err
+	}
+	if err := writer.Close(); err != nil {
+		return err
+	}
+	_ = client.Quit() // already accepted
+	return nil
+}
+
+var smtpTimeout = time.Minute
+
+// encodeEmailBody writes the text in base64. Plain 8-bit text breaks on servers
+// that refuse accents or lines over 998 bytes, and one paragraph is one line.
+func encodeEmailBody(body string) string {
+	body = strings.ReplaceAll(strings.ReplaceAll(body, "\r\n", "\n"), "\n", "\r\n")
+	encoded := base64.StdEncoding.EncodeToString([]byte(body))
+	var lines strings.Builder
+	for len(encoded) > 76 {
+		lines.WriteString(encoded[:76] + "\r\n")
+		encoded = encoded[76:]
+	}
+	return lines.String() + encoded + "\r\n"
 }
 
 var emailHeaderBreaks = strings.NewReplacer("\r", "", "\n", "")
@@ -546,7 +613,7 @@ func buildRawEmail(from, to, subject, body, replyTo string) string {
 		thread = fmt.Sprintf("In-Reply-To: <%s>\r\nReferences: <%s>\r\n", replyTo, replyTo)
 	}
 	return fmt.Sprintf("Date: %s\r\nMessage-ID: <%s@%s>\r\n%s", time.Now().Format(time.RFC1123Z), uuid.New().String(), domain, thread) +
-		fmt.Sprintf("From: %s\r\nTo: %s\r\nSubject: %s\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: 8bit\r\n\r\n%s", from, to, encodedSubject, body)
+		fmt.Sprintf("From: %s\r\nTo: %s\r\nSubject: %s\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: base64\r\n\r\n%s", from, to, encodedSubject, encodeEmailBody(body))
 }
 
 func (s *EmailService) fetchOAuthEmails(channelID string, settings *EmailChannelSettings) ([]fetchedEmail, error) {
@@ -1121,7 +1188,7 @@ func fetchInboxEmails(settings EmailChannelSettings) ([]fetchedEmail, uint32, er
 	lastUID := settings.LastUID
 	for idx, uid := range uids {
 		tag := fmt.Sprintf("a%03d", idx+4)
-		if _, err := fmt.Fprintf(conn, "%s UID FETCH %d (RFC822)\r\n", tag, uid); err != nil {
+		if _, err := fmt.Fprintf(conn, "%s UID FETCH %d (BODY.PEEK[])\r\n", tag, uid); err != nil {
 			return emails, lastUID, err
 		}
 		_, literals, err := readIMAPResponseWithLiterals(reader, tag)

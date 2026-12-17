@@ -52,6 +52,17 @@ func normalizeOutgoingWhatsAppLinks(message string) string {
 	})
 }
 
+// pageLimits reads limit and offset; the database refuses negative ones.
+func pageLimits(c *fiber.Ctx) (limit, offset int) {
+	if limit = c.QueryInt("limit", 50); limit <= 0 {
+		limit = 50
+	}
+	if offset = c.QueryInt("offset", 0); offset < 0 {
+		offset = 0
+	}
+	return limit, offset
+}
+
 // GET /api/conversations/counts - Lightweight endpoint for tab unread counts
 func GetConversationCounts(svc *services.Container) fiber.Handler {
 	return func(c *fiber.Ctx) error {
@@ -192,6 +203,10 @@ func StartConversation(svc *services.Container) fiber.Handler {
 		} else if err := svc.Message.AutoAssignIfUnassigned(conversationID, userID, companyID); err != nil {
 			log.Printf("[CONVERSATIONS] failed to auto-assign conversation %s: %v", conversationID, err)
 		}
+		// An attendant is taking over; the bot would talk over them.
+		if err := svc.Message.PauseAutomationForConversation(conversationID); err != nil {
+			log.Printf("[CONVERSATIONS] failed to pause automation of conversation %s: %v", conversationID, err)
+		}
 
 		// If message provided, send it
 		if body.Message != "" {
@@ -251,8 +266,7 @@ func GetConversations(svc *services.Container) fiber.Handler {
 		contactID := c.Query("contact_id")
 		assignedTo := c.Query("assigned_to")
 		unassigned := c.Query("unassigned")
-		limit := c.QueryInt("limit", 50)
-		offset := c.QueryInt("offset", 0)
+		limit, offset := pageLimits(c)
 
 		visibilityUserID := ""
 		visibilityRole := ""
@@ -278,8 +292,7 @@ func GetMyConversations(svc *services.Container) fiber.Handler {
 	return func(c *fiber.Ctx) error {
 		companyID := c.Locals("company_id").(string)
 		userID := c.Locals("user_id").(string)
-		limit := c.QueryInt("limit", 50)
-		offset := c.QueryInt("offset", 0)
+		limit, offset := pageLimits(c)
 
 		roleSlug, _ := c.Locals("role_slug").(string)
 		visibilityUserID := ""
@@ -440,13 +453,23 @@ func LinkConversationCustomerCompany(svc *services.Container) fiber.Handler {
 	}
 }
 
+func reopenError(c *fiber.Ctx, err error) error {
+	status := fiber.StatusInternalServerError
+	if errors.Is(err, services.ErrOtherConversationOpen) {
+		status = fiber.StatusConflict
+	} else if errors.Is(err, sql.ErrNoRows) {
+		return c.Status(fiber.StatusNotFound).JSON(fiber.Map{"error": "Conversa não encontrada"})
+	}
+	return c.Status(status).JSON(fiber.Map{"error": err.Error()})
+}
+
 func ReopenConversation(svc *services.Container) fiber.Handler {
 	return func(c *fiber.Ctx) error {
 		companyID := c.Locals("company_id").(string)
 		conversationID := c.Params("id")
 
 		if err := svc.Message.ReopenConversation(conversationID, companyID); err != nil {
-			return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": err.Error()})
+			return reopenError(c, err)
 		}
 
 		return c.JSON(fiber.Map{"message": "Conversation reopened"})
@@ -490,8 +513,7 @@ func GetConversationMessages(svc *services.Container) fiber.Handler {
 	return func(c *fiber.Ctx) error {
 		companyID := c.Locals("company_id").(string)
 		conversationID := c.Params("id")
-		limit := c.QueryInt("limit", 50)
-		offset := c.QueryInt("offset", 0)
+		limit, offset := pageLimits(c)
 
 		messages, err := svc.Message.GetConversationMessages(conversationID, companyID, limit, offset)
 		if err != nil {
@@ -569,6 +591,9 @@ func SendTextMessage(svc *services.Container) fiber.Handler {
 			_ = svc.DB.QueryRow(`SELECT co.is_blocked FROM conversations c JOIN contacts co ON co.id = c.contact_id WHERE c.id = $1 AND c.company_id = $2`, conversationID, companyID).Scan(&blocked)
 			if blocked {
 				return c.Status(fiber.StatusForbidden).JSON(fiber.Map{"error": "Este contato está bloqueado"})
+			}
+			if err := svc.Message.ReopenToReply(conversationID, companyID); err != nil {
+				return reopenError(c, err)
 			}
 		}
 
@@ -717,6 +742,10 @@ func SendTextMessage(svc *services.Container) fiber.Handler {
 }
 
 func isWebchatConversation(db *sql.DB, conversationID, companyID string) bool {
+	return conversationChannelType(db, conversationID, companyID) == "webchat"
+}
+
+func conversationChannelType(db *sql.DB, conversationID, companyID string) string {
 	var channelType string
 	_ = db.QueryRow(`
 		SELECT COALESCE(ch.type, '')
@@ -724,7 +753,7 @@ func isWebchatConversation(db *sql.DB, conversationID, companyID string) bool {
 		LEFT JOIN channels ch ON c.channel_id = ch.id
 		WHERE c.id = $1 AND c.company_id = $2
 	`, conversationID, companyID).Scan(&channelType)
-	return channelType == "webchat"
+	return channelType
 }
 
 // widgetMediaLinkTTL stays under the 10 minutes MediaProxy accepts.
@@ -763,6 +792,12 @@ func SendMediaMessage(svc *services.Container) fiber.Handler {
 		_ = svc.DB.QueryRow(`SELECT co.is_blocked FROM conversations c JOIN contacts co ON co.id = c.contact_id WHERE c.id = $1 AND c.company_id = $2`, conversationID, companyID).Scan(&blocked)
 		if blocked {
 			return c.Status(fiber.StatusForbidden).JSON(fiber.Map{"error": "Este contato está bloqueado"})
+		}
+		if conversationChannelType(svc.DB, conversationID, companyID) == "email" {
+			return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "Conversas de e-mail aceitam apenas texto, sem arquivos nem áudios"})
+		}
+		if err := svc.Message.ReopenToReply(conversationID, companyID); err != nil {
+			return reopenError(c, err)
 		}
 		if err := svc.Message.PauseAutomationForConversation(conversationID); err != nil {
 			return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": err.Error()})
@@ -888,6 +923,12 @@ func SendAudioMessage(svc *services.Container) fiber.Handler {
 		_ = svc.DB.QueryRow(`SELECT co.is_blocked FROM conversations c JOIN contacts co ON co.id = c.contact_id WHERE c.id = $1 AND c.company_id = $2`, conversationID, companyID).Scan(&blocked)
 		if blocked {
 			return c.Status(fiber.StatusForbidden).JSON(fiber.Map{"error": "Este contato está bloqueado"})
+		}
+		if conversationChannelType(svc.DB, conversationID, companyID) == "email" {
+			return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "Conversas de e-mail aceitam apenas texto, sem arquivos nem áudios"})
+		}
+		if err := svc.Message.ReopenToReply(conversationID, companyID); err != nil {
+			return reopenError(c, err)
 		}
 		if err := svc.Message.PauseAutomationForConversation(conversationID); err != nil {
 			return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": err.Error()})

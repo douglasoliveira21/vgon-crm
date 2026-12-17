@@ -178,6 +178,7 @@ type Conversation struct {
 	AssignedToName      *string    `json:"assigned_to_name,omitempty"`
 	TeamName            *string    `json:"team_name,omitempty"`
 	ChannelName         *string    `json:"channel_name,omitempty"`
+	ChannelType         *string    `json:"channel_type,omitempty"`
 	CreatedAt           time.Time  `json:"created_at"`
 	UpdatedAt           time.Time  `json:"updated_at"`
 }
