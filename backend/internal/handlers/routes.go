@@ -8,7 +8,7 @@ import (
 )
 
 func SetupRoutes(app *fiber.App, svc *services.Container, wsHub *websocket.Hub) {
-	app.Use(FriendlyErrors())
+	app.Use(FriendlyErrors(), CleanRequestText())
 
 	// Health check
 	app.Get("/health", Liveness())

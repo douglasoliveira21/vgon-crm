@@ -856,6 +856,9 @@ func (s *EvolutionService) SendAudioBase64(instanceName, phone, audioBase64 stri
 
 // HandleWebhook processes incoming webhook events from Evolution API
 func (s *EvolutionService) HandleWebhook(instanceName string, event map[string]interface{}) {
+	// Other systems sometimes send an invisible null character; the database
+	// refuses it, and the whole message was lost.
+	event, _ = CleanTextValues(event).(map[string]interface{})
 	eventType, _ := event["event"].(string)
 	eventType = normalizeEvolutionEventType(eventType)
 

@@ -597,12 +597,46 @@ func (s *MessageService) MarkFirstResponse(conversationID, companyID string) {
 }
 
 // AssignConversation assigns a conversation to a user
+// ErrConversationTaken means someone else assumed the conversation first.
+type ErrConversationTaken struct{ By string }
+
+func (e ErrConversationTaken) Error() string {
+	return "Esta conversa já foi assumida por " + e.By + "."
+}
+
 func (s *MessageService) AssignConversation(conversationID, userID, companyID string) error {
+	return s.assignConversation(conversationID, userID, companyID, false)
+}
+
+// TakeConversation assigns the conversation to the person taking it, unless
+// someone else did it first: two attendants clicking together were both told
+// it was theirs, and only the last one kept it.
+func (s *MessageService) TakeConversation(conversationID, userID, companyID string) error {
+	return s.assignConversation(conversationID, userID, companyID, true)
+}
+
+func (s *MessageService) assignConversation(conversationID, userID, companyID string, onlyIfFree bool) error {
 	tx, err := s.db.Begin()
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
+	if onlyIfFree {
+		var owner sql.NullString
+		var ownerName string
+		err := tx.QueryRow(`
+			SELECT conv.assigned_to::text, COALESCE(u.name, 'outra pessoa')
+			FROM conversations conv LEFT JOIN users u ON u.id = conv.assigned_to
+			WHERE conv.id = $1 AND conv.company_id = $2
+			FOR UPDATE OF conv
+		`, conversationID, companyID).Scan(&owner, &ownerName)
+		if err != nil {
+			return err
+		}
+		if owner.Valid && owner.String != userID {
+			return ErrConversationTaken{By: ownerName}
+		}
+	}
 
 	var sameCompany bool
 	if err := tx.QueryRow(`SELECT EXISTS (SELECT 1 FROM users WHERE id = $1 AND company_id = $2 AND COALESCE(is_active, true))`, userID, companyID).Scan(&sameCompany); err != nil {

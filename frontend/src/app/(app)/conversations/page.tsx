@@ -1428,9 +1428,10 @@ export default function ConversationsPage() {
       await api.post(`/conversations/${selectedConv.id}/assign`, { user_id: user?.id })
       toast.success('Conversa atribuída a você')
       fetchConversations()
-    } catch {
+    } catch (error: any) {
       setSelectedConv(prevConv)
-      toast.error('Erro ao atribuir')
+      toast.error(error.response?.data?.error || 'Erro ao atribuir')
+      if (error.response?.status === 409) fetchConversations()
     }
   }
 

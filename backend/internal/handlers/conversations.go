@@ -338,12 +338,20 @@ func AssignConversation(svc *services.Container) fiber.Handler {
 			return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "Invalid request"})
 		}
 
+		self := c.Locals("user_id").(string)
 		if body.UserID == "" {
-			body.UserID = c.Locals("user_id").(string)
+			body.UserID = self
 		}
 
-		if err := svc.Message.AssignConversation(conversationID, body.UserID, companyID); errors.Is(err, services.ErrOtherConversationOpen) {
+		assign := svc.Message.AssignConversation
+		if role, _ := c.Locals("role_slug").(string); body.UserID == self && middleware.RestrictedConversations(role) {
+			assign = svc.Message.TakeConversation
+		}
+		var taken services.ErrConversationTaken
+		if err := assign(conversationID, body.UserID, companyID); errors.Is(err, services.ErrOtherConversationOpen) {
 			return reopenError(c, err)
+		} else if errors.As(err, &taken) {
+			return c.Status(fiber.StatusConflict).JSON(fiber.Map{"error": taken.Error(), "code": "conversation_taken"})
 		} else if err != nil {
 			return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": err.Error()})
 		}

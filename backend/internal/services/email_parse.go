@@ -63,6 +63,23 @@ func textToUTF8(data []byte, charset string) string {
 	return cleanDatabaseText(text)
 }
 
+// CleanTextValues cleans every text inside decoded JSON.
+func CleanTextValues(value interface{}) interface{} {
+	switch typed := value.(type) {
+	case string:
+		return cleanDatabaseText(typed)
+	case map[string]interface{}:
+		for key, item := range typed {
+			typed[key] = CleanTextValues(item)
+		}
+	case []interface{}:
+		for index, item := range typed {
+			typed[index] = CleanTextValues(item)
+		}
+	}
+	return value
+}
+
 func cleanDatabaseText(text string) string {
 	return strings.ReplaceAll(strings.ToValidUTF8(text, "\uFFFD"), "\x00", "")
 }

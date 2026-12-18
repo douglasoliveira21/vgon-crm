@@ -578,7 +578,7 @@ func UpdateFunnel(svc *services.Container) fiber.Handler {
 			strings.TrimSpace(body.Name), body.Description, funnelID, companyID)
 		if err != nil {
 			log.Printf("[FUNNELS] failed to update funnel %s: %v", funnelID, err)
-			return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "Não foi possível salvar o funil"})
+			return storageError(c, err, "Não foi possível salvar o funil")
 		}
 		if rowsAffected(result) == 0 {
 			return c.Status(fiber.StatusNotFound).JSON(fiber.Map{"error": "Funil não encontrado"})
@@ -586,7 +586,7 @@ func UpdateFunnel(svc *services.Container) fiber.Handler {
 		if body.Stages != nil {
 			if problem, err := saveFunnelStages(tx, funnelID, *body.Stages); err != nil {
 				log.Printf("[FUNNELS] failed to save stages of funnel %s: %v", funnelID, err)
-				return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "Não foi possível salvar o funil"})
+				return storageError(c, err, "Não foi possível salvar o funil")
 			} else if problem != "" {
 				return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": problem})
 			}
@@ -3102,7 +3102,7 @@ func CreateWidget(svc *services.Container) fiber.Handler {
 			VALUES ($1, $2, $3, $4, $5, $6)
 		`, id, companyID, body.Name, body.PrimaryColor, body.GreetingMessage, body.Position); err != nil {
 			log.Printf("[WIDGETS] failed to create widget: %v", err)
-			return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "Failed to create widget"})
+			return storageError(c, err, "Não foi possível criar o widget")
 		}
 
 		return c.Status(fiber.StatusCreated).JSON(fiber.Map{"id": id})
@@ -3131,7 +3131,7 @@ func UpdateWidget(svc *services.Container) fiber.Handler {
 		`, body.Name, body.PrimaryColor, body.GreetingMessage, body.Position, body.IsActive, widgetID, companyID)
 		if err != nil {
 			log.Printf("[WIDGETS] failed to update widget %s: %v", widgetID, err)
-			return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "Failed to update widget"})
+			return storageError(c, err, "Não foi possível salvar o widget")
 		}
 		if updated, _ := result.RowsAffected(); updated == 0 {
 			return c.Status(fiber.StatusNotFound).JSON(fiber.Map{"error": "Widget não encontrado"})
@@ -3764,7 +3764,7 @@ func CreateTag(svc *services.Container) fiber.Handler {
 		id := uuid.New().String()
 		if _, err := svc.DB.Exec("INSERT INTO tags (id, company_id, name, color) VALUES ($1, $2, $3, $4)", id, companyID, body.Name, body.Color); err != nil {
 			log.Printf("[TAGS] failed to create tag: %v", err)
-			return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "Não foi possível criar a etiqueta"})
+			return storageError(c, err, "Não foi possível criar a etiqueta")
 		}
 
 		return c.Status(fiber.StatusCreated).JSON(fiber.Map{"id": id, "name": body.Name, "color": body.Color})

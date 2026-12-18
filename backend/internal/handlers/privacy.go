@@ -251,7 +251,7 @@ func CreateDataSubjectRequest(svc *services.Container) fiber.Handler {
 			        NULLIF($7, ''), NOW() + INTERVAL '15 days', NULLIF($8, '')::uuid)
 		`, id, companyID, body.ContactID, body.RequestType, body.RequesterName, body.RequesterEmail, body.Notes, userID)
 		if err != nil {
-			return c.Status(500).JSON(fiber.Map{"error": "Erro ao criar solicitação"})
+			return storageError(c, err, "Erro ao criar solicitação")
 		}
 		logAuditEvent(svc.DB, c, "privacy.request.create", "contact", body.ContactID, fiber.Map{"request_id": id, "type": body.RequestType})
 		return c.Status(201).JSON(fiber.Map{"id": id, "due_in_days": 15})

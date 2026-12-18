@@ -303,3 +303,11 @@ func TestSyncKeepsSettingsSavedMeanwhile(t *testing.T) {
 		t.Fatalf("status of the old password: %s", status)
 	}
 }
+
+func TestMessagesWithInvisibleCharactersArrive(t *testing.T) {
+	f, _ := glpiFixture(t, "send_text")
+	f.webhook("NUL1", "5511977776666", false, "oi\x00tudo bem")
+	f.eventually("stored", func() bool {
+		return f.text(`SELECT COUNT(*) FROM messages WHERE company_id = $1 AND external_id = 'NUL1' AND content = 'oitudo bem'`, f.company) == "1"
+	})
+}

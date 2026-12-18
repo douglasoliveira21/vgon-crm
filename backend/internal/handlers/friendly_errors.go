@@ -1,10 +1,12 @@
 package handlers
 
 import (
+	"bytes"
 	"encoding/json"
 	"log"
 	"strings"
 
+	"github.com/evocrm/backend/internal/services"
 	"github.com/gofiber/fiber/v2"
 	"github.com/google/uuid"
 )
@@ -40,6 +42,14 @@ func friendlyError(status int, text string) (int, string) {
 	case strings.Contains(text, "invalid input syntax for type uuid"):
 		// An address with a broken id points at nothing.
 		return fiber.StatusNotFound, "Registro não encontrado"
+	case strings.Contains(text, "value too long for type character varying"):
+		limit := ""
+		if open := strings.LastIndex(text, "("); open >= 0 {
+			limit = strings.TrimSuffix(text[open+1:], ")")
+		}
+		return fiber.StatusBadRequest, "Um dos textos passou do limite de " + limit + " caracteres. Diminua e tente de novo."
+	case strings.Contains(text, "invalid byte sequence for encoding"):
+		return fiber.StatusBadRequest, "O texto tem um caractere inválido. Digite-o de novo em vez de colar."
 	case status >= 500 && (strings.Contains(text, "pq: ") || strings.Contains(text, "sql: ")):
 		return status, internalErrorText
 	case status >= 500 && strings.Contains(text, "Evolution API"):
@@ -72,6 +82,24 @@ func brokenID(c *fiber.Ctx) bool {
 		}
 	}
 	return false
+}
+
+// CleanRequestText takes the null character out of texts sent to the API.
+// It cannot be stored, and refusing the whole form for an invisible
+// character pasted from elsewhere helps nobody.
+func CleanRequestText() fiber.Handler {
+	return func(c *fiber.Ctx) error {
+		body := c.Body()
+		if bytes.Contains(body, []byte(`\u0000`)) && strings.HasPrefix(string(c.Request().Header.ContentType()), fiber.MIMEApplicationJSON) {
+			var payload interface{}
+			if json.Unmarshal(body, &payload) == nil {
+				if cleaned, err := json.Marshal(services.CleanTextValues(payload)); err == nil {
+					c.Request().SetBody(cleaned)
+				}
+			}
+		}
+		return c.Next()
+	}
 }
 
 func FriendlyErrors() fiber.Handler {
@@ -116,3 +144,12 @@ func FriendlyErrors() fiber.Handler {
 }
 
 const whatsappUnreachable = "Não foi possível consultar a conexão do WhatsApp agora. Tente novamente em instantes."
+
+// storageError answers a failed save: a text over the column limit is the
+// person's to fix, so it gets a clear 400 instead of a generic failure.
+func storageError(c *fiber.Ctx, err error, fallback string) error {
+	if status, text := friendlyError(fiber.StatusInternalServerError, err.Error()); status == fiber.StatusBadRequest {
+		return c.Status(status).JSON(fiber.Map{"error": text})
+	}
+	return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": fallback})
+}
