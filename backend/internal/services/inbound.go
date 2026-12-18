@@ -104,6 +104,9 @@ func (s *EvolutionService) isCampaignMessage(messageID string) bool {
 	return err == nil && exists
 }
 
+// MessagePreview is the short text the conversation list shows.
+func MessagePreview(content, msgType string) string { return messagePreview(content, msgType) }
+
 func messagePreview(content, msgType string) string {
 	if preview := truncatePreview(content, 100); preview != "" {
 		return preview

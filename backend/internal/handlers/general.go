@@ -2,7 +2,9 @@ package handlers
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -10,6 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/evocrm/backend/internal/middleware"
 	"github.com/evocrm/backend/internal/safe"
@@ -2737,7 +2740,7 @@ func recordEmailCampaignMessage(db *sql.DB, companyID, channelID, userID string,
 			last_message_preview = $2,
 			updated_at = NOW()
 		WHERE id = $3 AND company_id = $4
-	`, subject, content, conversationID, companyID)
+	`, subject, services.MessagePreview(content, "text"), conversationID, companyID)
 	if err != nil {
 		return err
 	}
@@ -3192,9 +3195,16 @@ func SendWidgetMessage(svc *services.Container) fiber.Handler {
 		if body.Message == "" {
 			return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "Mensagem é obrigatória"})
 		}
+		if utf8.RuneCountInString(body.Message) > widgetMessageLimit {
+			return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": fmt.Sprintf("A mensagem pode ter no máximo %d caracteres. Divida o texto em partes.", widgetMessageLimit)})
+		}
 		if body.VisitorID == "" {
 			body.VisitorID = uuid.New().String()
 		}
+		// Anyone on the internet reaches this route; an address that is not
+		// an e-mail would only make every campaign to it fail later.
+		body.Email = widgetEmail(body.Email)
+		visitor := widgetVisitorKey(c.IP(), svc.Config.JWTSecret)
 
 		var companyID string
 		err := svc.DB.QueryRow("SELECT company_id FROM widgets WHERE id = $1 AND is_active = true", widgetID).Scan(&companyID)
@@ -3229,6 +3239,12 @@ func SendWidgetMessage(svc *services.Container) fiber.Handler {
 		if blocked {
 			return c.Status(fiber.StatusForbidden).JSON(fiber.Map{"error": "Este chat não está disponível para você"})
 		}
+		if tooMany, err := widgetFlooding(svc.DB, companyID, conversationID, visitor); err != nil {
+			log.Printf("[WIDGET] failed to count visitor activity of widget %s: %v", widgetID, err)
+		} else if tooMany {
+			c.Set("Retry-After", "60")
+			return c.Status(fiber.StatusTooManyRequests).JSON(fiber.Map{"error": "Muitas mensagens em pouco tempo. Aguarde um minuto e tente de novo."})
+		}
 
 		messageType := "text"
 		var mediaURL, mediaFileName string
@@ -3251,7 +3267,7 @@ func SendWidgetMessage(svc *services.Container) fiber.Handler {
 			return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": err.Error()})
 		}
 		if conversationID == "" {
-			conversationID, err = createWidgetConversation(svc.DB, companyID, channelID, contactID, body.PageURL)
+			conversationID, err = createWidgetConversation(svc.DB, companyID, channelID, contactID, body.PageURL, visitor)
 			if err == nil {
 				noteWidgetKnownContact(svc.DB, companyID, conversationID, contactID, body.Email, body.Phone)
 			}
@@ -3271,7 +3287,7 @@ func SendWidgetMessage(svc *services.Container) fiber.Handler {
 			UPDATE conversations
 			SET last_message_at = NOW(), last_message_preview = $1, unread_count = unread_count + 1, updated_at = NOW()
 			WHERE id = $2
-		`, body.Message, conversationID)
+		`, services.MessagePreview(body.Message, messageType), conversationID)
 
 		event := fiber.Map{
 			"id": messageID, "conversation_id": conversationID, "sender_type": "contact",
@@ -3509,9 +3525,51 @@ func noteWidgetKnownContact(db *sql.DB, companyID, conversationID, contactID, em
 	}
 }
 
-func createWidgetConversation(db *sql.DB, companyID, channelID, contactID, pageURL string) (string, error) {
+// What one person writing in the site chat never reaches; a script opening a
+// conversation per request filled the inbox with a thousand a minute.
+const (
+	widgetMessageLimit          = 4000
+	widgetNewConversationsLimit = 5  // per address, every 10 minutes
+	widgetMessagesPerMinute     = 30 // per conversation
+)
+
+// widgetVisitorKey tells visitors apart without storing their IP address.
+func widgetVisitorKey(ip, secret string) string {
+	sum := sha256.Sum256([]byte(secret + "|widget|" + ip))
+	return hex.EncodeToString(sum[:12])
+}
+
+func widgetFlooding(db *sql.DB, companyID, conversationID, visitor string) (bool, error) {
+	var count int
+	if conversationID != "" {
+		err := db.QueryRow(`SELECT COUNT(*) FROM messages WHERE conversation_id = $1 AND sender_type = 'contact'
+			AND created_at > NOW() - INTERVAL '1 minute'`, conversationID).Scan(&count)
+		return count >= widgetMessagesPerMinute, err
+	}
+	err := db.QueryRow(`SELECT COUNT(*) FROM conversations WHERE company_id = $1 AND metadata->>'visitor' = $2
+		AND created_at > NOW() - INTERVAL '10 minutes'`, companyID, visitor).Scan(&count)
+	return count >= widgetNewConversationsLimit, err
+}
+
+func widgetPageURL(value string) string {
+	value = strings.TrimSpace(value)
+	if runes := []rune(value); len(runes) > 2000 {
+		value = string(runes[:2000])
+	}
+	return value
+}
+
+func widgetEmail(value string) string {
+	email := normalizeSuppressionDestination("email", value)
+	if at := strings.LastIndex(email, "@"); at < 1 || !strings.Contains(email[at:], ".") {
+		return ""
+	}
+	return email
+}
+
+func createWidgetConversation(db *sql.DB, companyID, channelID, contactID, pageURL, visitor string) (string, error) {
 	conversationID := uuid.New().String()
-	metadata, _ := json.Marshal(fiber.Map{"page_url": pageURL})
+	metadata, _ := json.Marshal(fiber.Map{"page_url": widgetPageURL(pageURL), "visitor": visitor})
 	_, err := db.Exec(`
 		INSERT INTO conversations (id, company_id, contact_id, channel_id, status, priority, metadata, last_message_at)
 		VALUES ($1, $2, $3, $4, 'open', 'normal', $5, NOW())
