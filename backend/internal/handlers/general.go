@@ -2584,6 +2584,11 @@ func SendEmailCampaign(svc *services.Container) fiber.Handler {
 		if !body.SendToAll && len(body.ContactIDs) == 0 {
 			return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "Selecione pelo menos um contato"})
 		}
+		// WhatsApp campaigns wait for an administrator's approval; an e-mail
+		// to the whole base has none, so only an administrator sends it.
+		if role, _ := c.Locals("role_slug").(string); body.SendToAll && role != "admin" && role != "super-admin" {
+			return c.Status(fiber.StatusForbidden).JSON(fiber.Map{"error": "Só um administrador pode enviar e-mail para todos os contatos. Selecione os contatos manualmente."})
+		}
 		if !body.SendToAll {
 			for _, contactID := range body.ContactIDs {
 				if _, err := uuid.Parse(contactID); err != nil {

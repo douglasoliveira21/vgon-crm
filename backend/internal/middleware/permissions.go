@@ -7,7 +7,9 @@ var rolePermissions = map[string][]string{
 	"admin":       {"*"},
 	"supervisor": {
 		"dashboard.view", "search.view", "profile.*", "conversations.*",
-		"contacts.*", "companies.*", "teams.view", "teams.members.manage",
+		// Deleting a contact erases all its conversations, colleagues' included:
+		// administrators only.
+		"contacts.view", "contacts.edit", "companies.*", "teams.view", "teams.members.manage",
 		"funnels.*", "deals.*", "metrics.view", "glpi.*",
 		"announcements.view", "quick_replies.view", "users.view",
 	},
@@ -21,7 +23,7 @@ var rolePermissions = map[string][]string{
 	"sales": {
 		"dashboard.view", "search.view", "profile.*", "conversations.own",
 		"conversations.create",
-		"contacts.*", "companies.*", "teams.view", "funnels.*", "deals.*",
+		"contacts.view", "contacts.edit", "companies.*", "teams.view", "funnels.*", "deals.*",
 		"announcements.view", "quick_replies.view", "users.view",
 	},
 	"marketing": {

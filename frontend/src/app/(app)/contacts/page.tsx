@@ -70,6 +70,8 @@ export default function ContactsPage() {
   const [startingConversation, setStartingConversation] = useState(false)
   const [selectedContactIds, setSelectedContactIds] = useState<string[]>([])
   const [deletingSelected, setDeletingSelected] = useState(false)
+  // Deleting a contact erases all its conversations: administrators only.
+  const canDelete = ['admin', 'super-admin'].includes(useAuthStore((state) => state.user?.role_slug) || '')
 
   const {
     data: contactsData,
@@ -215,7 +217,7 @@ export default function ContactsPage() {
         />
       </div>
 
-      {selectedContactIds.length > 0 && (
+      {canDelete && selectedContactIds.length > 0 && (
         <div className="mb-4 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-red-100 bg-red-50 px-4 py-3">
           <span className="text-sm font-medium text-red-800">{selectedContactIds.length} selecionado{selectedContactIds.length === 1 ? '' : 's'}</span>
           <div className="flex items-center gap-2">
@@ -233,9 +235,11 @@ export default function ContactsPage() {
         <table className="w-full min-w-[760px]">
           <thead className="bg-gray-50 border-b border-gray-100">
             <tr>
-			  <th className="w-12 px-4 py-3 text-center">
-				<input type="checkbox" checked={allVisibleSelected} onChange={toggleVisibleSelection} aria-label="Selecionar todos os contatos desta página" className="h-4 w-4 accent-primary-600" />
-			  </th>
+			  {canDelete && (
+			    <th className="w-12 px-4 py-3 text-center">
+				  <input type="checkbox" checked={allVisibleSelected} onChange={toggleVisibleSelection} aria-label="Selecionar todos os contatos desta página" className="h-4 w-4 accent-primary-600" />
+			    </th>
+			  )}
               <th className="text-left px-6 py-3 text-xs font-medium text-gray-500 uppercase">Contato</th>
               <th className="text-left px-6 py-3 text-xs font-medium text-gray-500 uppercase">Telefone</th>
               <th className="text-left px-6 py-3 text-xs font-medium text-gray-500 uppercase">E-mail</th>
@@ -247,9 +251,9 @@ export default function ContactsPage() {
           <tbody className="divide-y divide-gray-50">
             {contacts.map((contact) => (
               <tr key={contact.id} className="hover:bg-gray-50 transition-colors">
-				<td className="px-4 py-4 text-center">
+				{canDelete && <td className="px-4 py-4 text-center">
 				  <input type="checkbox" checked={selectedContactIds.includes(contact.id)} onChange={() => toggleContactSelection(contact.id)} aria-label={`Selecionar ${contact.name || contact.phone || contact.email || 'contato'}`} className="h-4 w-4 accent-primary-600" />
-				</td>
+				</td>}
                 <td className="px-6 py-4">
                   <div className="flex items-center gap-3">
                     <div className="w-9 h-9 bg-primary-100 rounded-full flex items-center justify-center overflow-hidden flex-shrink-0">
@@ -307,13 +311,15 @@ export default function ContactsPage() {
                     >
                       <ShieldCheck size={14} />
                     </button>
-                    <button
-                      onClick={() => deleteContact(contact.id)}
-                      className="p-1.5 text-gray-400 hover:text-red-600 hover:bg-red-50 rounded"
-                      title="Remover contato"
-                    >
-                      <Trash2 size={14} />
-                    </button>
+                    {canDelete && (
+                      <button
+                        onClick={() => deleteContact(contact.id)}
+                        className="p-1.5 text-gray-400 hover:text-red-600 hover:bg-red-50 rounded"
+                        title="Remover contato"
+                      >
+                        <Trash2 size={14} />
+                      </button>
+                    )}
                   </div>
                 </td>
               </tr>
@@ -859,6 +865,8 @@ function ContactFormModal({
   const [tags, setTags] = useState<ContactTag[]>([])
   const [selectedTagIds, setSelectedTagIds] = useState<string[]>(contact?.tags?.map((tag) => tag.id) || [])
   const [newTagName, setNewTagName] = useState('')
+  // Tags belong to the whole company: attendants and sellers only use them.
+  const canCreateTag = !['agent', 'sales'].includes(useAuthStore((state) => state.user?.role_slug) || '')
   const [loadingTags, setLoadingTags] = useState(Boolean(contact))
   const [tagsLoaded, setTagsLoaded] = useState(false)
   const [creatingTag, setCreatingTag] = useState(false)
@@ -1098,7 +1106,7 @@ function ContactFormModal({
                     {tags.length === 0 && <p className="text-sm text-gray-500">Nenhuma tag cadastrada.</p>}
                   </div>
 
-                  <div className="mt-3 flex gap-2">
+                  {canCreateTag && <div className="mt-3 flex gap-2">
                     <input
                       type="text"
                       value={newTagName}
@@ -1121,7 +1129,7 @@ function ContactFormModal({
                       <Plus size={16} />
                       {creatingTag ? 'Criando...' : 'Criar'}
                     </button>
-                  </div>
+                  </div>}
                 </>
               )}
             </div>

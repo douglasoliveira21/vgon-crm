@@ -262,8 +262,9 @@ func SetupRoutes(app *fiber.App, svc *services.Container, wsHub *websocket.Hub) 
 	// Tags
 	tags := protected.Group("/tags")
 	tags.Get("/", GetTags(svc))
-	tags.Post("/", middleware.RBACMiddleware("contacts.edit"), CreateTag(svc))
-	tags.Delete("/:id", middleware.RBACMiddleware("contacts.edit"), DeleteTag(svc))
+	// A tag belongs to the whole company: attendants and sellers only put it on contacts.
+	tags.Post("/", middleware.RBACMiddleware("contacts.edit"), middleware.DenyRoles("agent", "sales"), CreateTag(svc))
+	tags.Delete("/:id", middleware.RBACMiddleware("contacts.edit"), middleware.DenyRoles("agent", "sales"), DeleteTag(svc))
 
 	// Quick Replies
 	quickReplies := protected.Group("/quick-replies")

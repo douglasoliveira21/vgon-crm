@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/gofiber/fiber/v2"
+	"github.com/google/uuid"
 )
 
 func TestTextsTheDatabaseCannotStore(t *testing.T) {
@@ -154,5 +155,64 @@ func TestListsHaveAMaximumSize(t *testing.T) {
 	_, out := e.call(e.user("admin"), "GET", "/api/contacts?limit=100000000", nil)
 	if fmt.Sprint(out["limit"]) != "500" {
 		t.Fatalf("limit = %v", out["limit"])
+	}
+}
+
+func TestOnlyAdminDeletesContacts(t *testing.T) {
+	e := newEnv(t)
+	conv, contact := e.conversation("open")
+	e.exec(`UPDATE conversations SET assigned_to = $1 WHERE id = $2`, e.user("agent"), conv)
+	for _, role := range []string{"sales", "supervisor", "agent", "marketing"} {
+		user := e.user(role)
+		if status, _ := e.call(user, "DELETE", "/api/contacts/"+contact, nil); status != 403 {
+			t.Fatalf("%s deleted a contact: %d", role, status)
+		}
+		if status, _ := e.call(user, "POST", "/api/contacts/bulk-delete", fiber.Map{"contact_ids": []string{contact}}); status != 403 {
+			t.Fatalf("%s bulk-deleted contacts: %d", role, status)
+		}
+	}
+	e.want("conversation kept", e.text(`SELECT COUNT(*)::text FROM conversations WHERE id = $1`, conv), "1")
+	e.ok(e.user("admin"), "DELETE", "/api/contacts/"+contact, nil)
+}
+
+func TestTagsAreManagedAboveAttendants(t *testing.T) {
+	e := newEnv(t)
+	admin := e.user("admin")
+	for _, role := range []string{"agent", "sales"} {
+		user := e.user(role)
+		var tag string
+		if err := e.db.QueryRow(`INSERT INTO tags (company_id, name) VALUES ($1, $2) RETURNING id`, e.company, "t-"+role).Scan(&tag); err != nil {
+			t.Fatal(err)
+		}
+		if status, _ := e.call(user, "DELETE", "/api/tags/"+tag, nil); status != 403 {
+			t.Fatalf("%s deleted a tag: %d", role, status)
+		}
+		if status, _ := e.call(user, "POST", "/api/tags", fiber.Map{"name": "nova-" + role, "color": "#000000"}); status != 403 {
+			t.Fatalf("%s created a tag: %d", role, status)
+		}
+		// Putting an existing tag on a contact still works.
+		_, contact := e.conversation("open")
+		e.ok(user, "POST", "/api/contacts/"+contact+"/tags", fiber.Map{"tag_id": tag})
+	}
+	e.ok(e.user("supervisor"), "POST", "/api/tags", fiber.Map{"name": "do-supervisor", "color": "#000000"})
+	e.ok(admin, "POST", "/api/tags", fiber.Map{"name": "do-admin", "color": "#000000"})
+}
+
+func TestOnlyAdminEmailsTheWholeBase(t *testing.T) {
+	e := newEnv(t)
+	channel := uuid.NewString()
+	e.exec(`INSERT INTO channels (id, company_id, name, type, status, is_active) VALUES ($1, $2, 'E', 'email', 'connected', true)`, channel, e.company)
+	contact := uuid.NewString()
+	e.exec(`INSERT INTO contacts (id, company_id, name, email) VALUES ($1, $2, 'C', 'c@example.test')`, contact, e.company)
+	marketing := e.user("marketing")
+	status, _ := e.call(marketing, "POST", "/api/campaigns/email/send", fiber.Map{"channel_id": channel, "subject": "a", "content": "b", "send_to_all": true})
+	e.want("marketing to everyone", status, 403)
+	status, out := e.call(marketing, "POST", "/api/campaigns/email/send", fiber.Map{"channel_id": channel, "subject": "a", "content": "b", "contact_ids": []string{contact}})
+	if status != 200 {
+		t.Fatalf("marketing to chosen contacts: %d %v", status, out)
+	}
+	status, out = e.call(e.user("admin"), "POST", "/api/campaigns/email/send", fiber.Map{"channel_id": channel, "subject": "a", "content": "b", "send_to_all": true})
+	if status != 200 {
+		t.Fatalf("admin to everyone: %d %v", status, out)
 	}
 }

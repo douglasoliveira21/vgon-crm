@@ -7,6 +7,7 @@ import { useQuery } from '@tanstack/react-query'
 import toast from 'react-hot-toast'
 import { ArrowLeft, CheckCircle2, Loader2, Mail, Search, Send, Users, XCircle } from 'lucide-react'
 import { ChannelIcon } from '@/components/channel-icon'
+import { useAuthStore } from '@/store/auth'
 
 interface EmailChannel {
   id: string
@@ -38,7 +39,10 @@ interface SendResult {
 
 export default function EmailCampaignPage() {
   const [sending, setSending] = useState(false)
-  const [targetType, setTargetType] = useState<'all' | 'selected'>('all')
+  // Sending to the whole base is for administrators; others pick the contacts.
+  const canSendAll = ['admin', 'super-admin'].includes(useAuthStore((state) => state.user?.role_slug) || '')
+  const [chosenTarget, setTargetType] = useState<'all' | 'selected'>('all')
+  const targetType = canSendAll ? chosenTarget : 'selected'
   const [selectedIds, setSelectedIds] = useState<string[]>([])
   const [search, setSearch] = useState('')
   const [result, setResult] = useState<SendResult | null>(null)
@@ -252,13 +256,15 @@ export default function EmailCampaignPage() {
               </div>
 
               <div className="grid grid-cols-1 md:grid-cols-2 gap-3 mb-4">
-                <label className="flex items-center gap-3 rounded-lg border border-gray-200 p-3 cursor-pointer hover:bg-gray-50">
-                  <input type="radio" checked={targetType === 'all'} onChange={() => setTargetType('all')} />
-                  <div>
-                    <p className="text-sm font-medium text-gray-900">Todos com e-mail</p>
-                    <p className="text-xs text-gray-400">{contacts.length} contatos elegíveis</p>
-                  </div>
-                </label>
+                {canSendAll && (
+                  <label className="flex items-center gap-3 rounded-lg border border-gray-200 p-3 cursor-pointer hover:bg-gray-50">
+                    <input type="radio" checked={targetType === 'all'} onChange={() => setTargetType('all')} />
+                    <div>
+                      <p className="text-sm font-medium text-gray-900">Todos com e-mail</p>
+                      <p className="text-xs text-gray-400">{contacts.length} contatos elegíveis</p>
+                    </div>
+                  </label>
+                )}
                 <label className="flex items-center gap-3 rounded-lg border border-gray-200 p-3 cursor-pointer hover:bg-gray-50">
                   <input type="radio" checked={targetType === 'selected'} onChange={() => setTargetType('selected')} />
                   <div>
