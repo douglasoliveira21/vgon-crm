@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"encoding/json"
 	"log"
 	"os"
 	"os/signal"
@@ -59,23 +58,7 @@ func main() {
 
 	// Initialize WebSocket hub
 	wsHub := websocket.NewHub()
-	wsHub.SetAuthorizer(func(client *websocket.Client, message *websocket.WSMessage) bool {
-		if !middleware.RestrictedConversations(client.RoleSlug) {
-			return true
-		}
-		var payload map[string]interface{}
-		if json.Unmarshal(message.Data, &payload) != nil {
-			return false
-		}
-		conversationID, _ := payload["conversation_id"].(string)
-		if conversationID == "" {
-			conversationID, _ = payload["id"].(string)
-		}
-		if conversationID == "" {
-			return true
-		}
-		return middleware.CanAccessConversation(db, conversationID, client.CompanyID, client.UserID, client.RoleSlug)
-	})
+	wsHub.SetAuthorizer(handlers.LiveEventAuthorizer(db))
 	safe.Go("ws-hub", wsHub.Run)
 
 	// Initialize services

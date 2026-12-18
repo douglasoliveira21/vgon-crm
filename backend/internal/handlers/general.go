@@ -478,6 +478,82 @@ func CreateFunnel(svc *services.Container) fiber.Handler {
 	}
 }
 
+type funnelStageInput struct {
+	ID     string `json:"id"`
+	Name   string `json:"name"`
+	Color  string `json:"color"`
+	IsWon  bool   `json:"is_won"`
+	IsLost bool   `json:"is_lost"`
+}
+
+// saveFunnelStages makes the funnel's stages the given list, in its order.
+// A stage left out is removed only when no deal is in it, since a deal must
+// always stand in some stage. The answer is a message for the person, or "".
+func saveFunnelStages(tx *sql.Tx, funnelID string, stages []funnelStageInput) (string, error) {
+	if len(stages) == 0 {
+		return "O funil precisa de pelo menos uma etapa", nil
+	}
+	current := map[string]string{}
+	rows, err := tx.Query("SELECT id::text, name FROM funnel_stages WHERE funnel_id = $1", funnelID)
+	if err != nil {
+		return "", err
+	}
+	for rows.Next() {
+		var id, name string
+		if err := rows.Scan(&id, &name); err != nil {
+			rows.Close()
+			return "", err
+		}
+		current[id] = name
+	}
+	rows.Close()
+	kept := map[string]bool{}
+	for _, stage := range stages {
+		if strings.TrimSpace(stage.Name) == "" {
+			return "Todas as etapas precisam de nome", nil
+		}
+		if stage.ID != "" {
+			if _, ok := current[stage.ID]; !ok {
+				return "Uma das etapas não pertence a este funil. Recarregue a página.", nil
+			}
+			kept[stage.ID] = true
+		}
+	}
+	for id, name := range current {
+		if kept[id] {
+			continue
+		}
+		var deals int
+		if err := tx.QueryRow("SELECT COUNT(*) FROM deals WHERE stage_id = $1", id).Scan(&deals); err != nil {
+			return "", err
+		}
+		if deals > 0 {
+			return fmt.Sprintf("A etapa \"%s\" tem %d negócio(s). Mova-os para outra etapa antes de removê-la.", name, deals), nil
+		}
+		if _, err := tx.Exec("DELETE FROM funnel_stages WHERE id = $1", id); err != nil {
+			return "", err
+		}
+	}
+	for position, stage := range stages {
+		color := stage.Color
+		if color == "" {
+			color = "#3B82F6"
+		}
+		name := strings.TrimSpace(stage.Name)
+		if stage.ID != "" {
+			_, err = tx.Exec(`UPDATE funnel_stages SET name = $1, color = $2, position = $3, is_won = $4, is_lost = $5 WHERE id = $6`,
+				name, color, position, stage.IsWon, stage.IsLost, stage.ID)
+		} else {
+			_, err = tx.Exec(`INSERT INTO funnel_stages (id, funnel_id, name, color, position, is_won, is_lost) VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+				uuid.New().String(), funnelID, name, color, position, stage.IsWon, stage.IsLost)
+		}
+		if err != nil {
+			return "", err
+		}
+	}
+	return "", nil
+}
+
 func UpdateFunnel(svc *services.Container) fiber.Handler {
 	return func(c *fiber.Ctx) error {
 		companyID := c.Locals("company_id").(string)
@@ -486,12 +562,19 @@ func UpdateFunnel(svc *services.Container) fiber.Handler {
 		var body struct {
 			Name        string `json:"name"`
 			Description string `json:"description"`
+			// Left out, the stages stay as they are.
+			Stages *[]funnelStageInput `json:"stages"`
 		}
 		if err := c.BodyParser(&body); err != nil || strings.TrimSpace(body.Name) == "" {
 			return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "Informe o nome do funil"})
 		}
 
-		result, err := svc.DB.Exec("UPDATE funnels SET name = $1, description = $2, updated_at = NOW() WHERE id = $3 AND company_id = $4",
+		tx, err := svc.DB.Begin()
+		if err != nil {
+			return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "Não foi possível salvar o funil"})
+		}
+		defer tx.Rollback()
+		result, err := tx.Exec("UPDATE funnels SET name = $1, description = $2, updated_at = NOW() WHERE id = $3 AND company_id = $4",
 			strings.TrimSpace(body.Name), body.Description, funnelID, companyID)
 		if err != nil {
 			log.Printf("[FUNNELS] failed to update funnel %s: %v", funnelID, err)
@@ -500,8 +583,19 @@ func UpdateFunnel(svc *services.Container) fiber.Handler {
 		if rowsAffected(result) == 0 {
 			return c.Status(fiber.StatusNotFound).JSON(fiber.Map{"error": "Funil não encontrado"})
 		}
+		if body.Stages != nil {
+			if problem, err := saveFunnelStages(tx, funnelID, *body.Stages); err != nil {
+				log.Printf("[FUNNELS] failed to save stages of funnel %s: %v", funnelID, err)
+				return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "Não foi possível salvar o funil"})
+			} else if problem != "" {
+				return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": problem})
+			}
+		}
+		if err := tx.Commit(); err != nil {
+			return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "Não foi possível salvar o funil"})
+		}
 
-		return c.JSON(fiber.Map{"message": "Funnel updated"})
+		return c.JSON(fiber.Map{"message": "Funil salvo"})
 	}
 }
 

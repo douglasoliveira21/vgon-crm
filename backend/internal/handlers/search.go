@@ -26,21 +26,27 @@ func GlobalSearch(svc *services.Container) fiber.Handler {
 
 		like := "%" + services.EscapeLike(query) + "%"
 		phones := pq.Array(services.PhoneSearchPatterns(query))
-		contacts, err := searchContacts(svc, companyID, like, phones)
-		if err != nil {
-			return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": err.Error()})
+		// Each role finds only what its own screens already show.
+		contacts, conversations, companies := []fiber.Map{}, []fiber.Map{}, []fiber.Map{}
+		var err error
+		if middleware.RoleHasPermission(roleSlug, "contacts.view") {
+			if contacts, err = searchContacts(svc, companyID, like, phones); err != nil {
+				return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": err.Error()})
+			}
 		}
-		visibilityUserID := ""
-		if middleware.RestrictedConversations(roleSlug) {
-			visibilityUserID = userID
+		if middleware.RoleHasPermission(roleSlug, "conversations.own") {
+			visibilityUserID := ""
+			if middleware.RestrictedConversations(roleSlug) {
+				visibilityUserID = userID
+			}
+			if conversations, err = searchConversations(svc, companyID, like, phones, visibilityUserID, roleSlug); err != nil {
+				return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": err.Error()})
+			}
 		}
-		conversations, err := searchConversations(svc, companyID, like, phones, visibilityUserID, roleSlug)
-		if err != nil {
-			return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": err.Error()})
-		}
-		companies, err := searchCompanies(svc, companyID, like, services.CleanCNPJ(query))
-		if err != nil {
-			return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": err.Error()})
+		if middleware.RoleHasPermission(roleSlug, "companies.view") {
+			if companies, err = searchCompanies(svc, companyID, like, services.CleanCNPJ(query)); err != nil {
+				return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": err.Error()})
+			}
 		}
 
 		return c.JSON(fiber.Map{

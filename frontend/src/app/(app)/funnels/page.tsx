@@ -47,6 +47,7 @@ export default function FunnelsPage() {
   const [editingDeal, setEditingDeal] = useState<Deal | null>(null)
   const [selectedFunnelId, setSelectedFunnelId] = useState('')
   const [showCreateFunnel, setShowCreateFunnel] = useState(false)
+  const [editingFunnel, setEditingFunnel] = useState<Funnel | null>(null)
   const [showCreateDeal, setShowCreateDeal] = useState(false)
   const [targetStageId, setTargetStageId] = useState('')
   const [dragDealId, setDragDealId] = useState<string | null>(null)
@@ -150,7 +151,12 @@ export default function FunnelsPage() {
   }
 
   const deleteFunnel = async (funnelId: string) => {
-    if (!confirm('Remover este funil e todas as oportunidades?')) return
+    const funnelName = funnels.find((f) => f.id === funnelId)?.name || 'este funil'
+    const count = deals.length
+    const warning = count
+      ? `Remover o funil "${funnelName}"? ${count === 1 ? 'O negócio dele também será apagado' : `Os ${count} negócios dele também serão apagados`} e não será possível recuperar.`
+      : `Remover o funil "${funnelName}"?`
+    if (!confirm(warning)) return
     try {
       await api.delete(`/funnels/${funnelId}`)
       toast.success('Funil removido')
@@ -214,6 +220,16 @@ export default function FunnelsPage() {
               R$ {totalValue.toLocaleString('pt-BR', { minimumFractionDigits: 2 })}
             </p>
           </div>
+          {canEdit && selectedFunnel && (
+            <button
+              onClick={() => setEditingFunnel(selectedFunnel)}
+              className="p-2 text-gray-400 hover:text-primary-600 rounded-lg hover:bg-gray-100"
+              title="Editar funil e etapas"
+              aria-label="Editar funil e etapas"
+            >
+              <Pencil size={18} />
+            </button>
+          )}
           {canEdit && selectedFunnel && (
             <button
               onClick={() => deleteFunnel(selectedFunnel.id)}
@@ -367,6 +383,15 @@ export default function FunnelsPage() {
         />
       )}
 
+      {editingFunnel && (
+        <CreateFunnelModal
+          key={editingFunnel.id}
+          funnel={editingFunnel}
+          onClose={() => setEditingFunnel(null)}
+          onCreated={() => { setEditingFunnel(null); fetchFunnels(); fetchDealsQuery() }}
+        />
+      )}
+
       {/* Create Deal Modal */}
       {showCreateDeal && (
         <DealModal
@@ -386,9 +411,13 @@ export default function FunnelsPage() {
   )
 }
 
-function CreateFunnelModal({ onClose, onCreated }: { onClose: () => void; onCreated: () => void }) {
-  const [name, setName] = useState('')
-  const [stages, setStages] = useState([
+type StageDraft = { id?: string; name: string; color: string; is_won: boolean; is_lost: boolean; deal_count?: number }
+
+function CreateFunnelModal({ funnel, onClose, onCreated }: { funnel?: Funnel; onClose: () => void; onCreated: () => void }) {
+  const [name, setName] = useState(funnel?.name || '')
+  const [stages, setStages] = useState<StageDraft[]>(funnel ? [...funnel.stages].sort((a, b) => a.position - b.position).map((s) => ({
+    id: s.id, name: s.name, color: s.color || '#6B7280', is_won: s.is_won, is_lost: s.is_lost, deal_count: s.deal_count,
+  })) : [
     { name: 'Novo Lead', color: '#3B82F6', is_won: false, is_lost: false },
     { name: 'Qualificação', color: '#F59E0B', is_won: false, is_lost: false },
     { name: 'Proposta', color: '#8B5CF6', is_won: false, is_lost: false },
@@ -397,18 +426,35 @@ function CreateFunnelModal({ onClose, onCreated }: { onClose: () => void; onCrea
   const [saving, setSaving] = useState(false)
 
   const addStage = () => setStages([...stages, { name: '', color: '#6B7280', is_won: false, is_lost: false }])
-  const removeStage = (i: number) => setStages(stages.filter((_, idx) => idx !== i))
+  const removeStage = (i: number) => {
+    if (stages[i].deal_count) {
+      toast.error(`A etapa "${stages[i].name}" tem negócios. Mova-os para outra etapa antes de removê-la.`)
+      return
+    }
+    setStages(stages.filter((_, idx) => idx !== i))
+  }
+  const moveStage = (i: number, step: number) => {
+    const next = [...stages]
+    ;[next[i], next[i + step]] = [next[i + step], next[i]]
+    setStages(next)
+  }
 
   const handleCreate = async () => {
     if (!name.trim()) { toast.error('Nome é obrigatório'); return }
     if (stages.some(s => !s.name.trim())) { toast.error('Todas as etapas precisam de nome'); return }
     setSaving(true)
     try {
-      await api.post('/funnels', { name, stages })
-      toast.success('Funil criado!')
+      const payload = stages.map(({ deal_count, ...stage }) => stage)
+      if (funnel) {
+        await api.put(`/funnels/${funnel.id}`, { name, description: funnel.description || '', stages: payload })
+        toast.success('Funil salvo')
+      } else {
+        await api.post('/funnels', { name, stages: payload })
+        toast.success('Funil criado!')
+      }
       onCreated()
-    } catch {
-      toast.error('Erro ao criar')
+    } catch (error: any) {
+      toast.error(error.response?.data?.error || (funnel ? 'Erro ao salvar' : 'Erro ao criar'))
     } finally {
       setSaving(false)
     }
@@ -418,7 +464,7 @@ function CreateFunnelModal({ onClose, onCreated }: { onClose: () => void; onCrea
     <div className="fixed inset-0 bg-black/50 flex items-center justify-center z-50 p-4">
       <div className="bg-white rounded-2xl p-6 w-full max-w-lg max-h-[90vh] overflow-y-auto">
         <div className="flex items-center justify-between mb-4">
-          <h3 className="text-lg font-semibold text-gray-900">Criar funil de vendas</h3>
+          <h3 className="text-lg font-semibold text-gray-900">{funnel ? 'Editar funil de vendas' : 'Criar funil de vendas'}</h3>
           <button onClick={onClose} className="text-gray-400 hover:text-gray-600"><X size={20} /></button>
         </div>
 
@@ -444,7 +490,7 @@ function CreateFunnelModal({ onClose, onCreated }: { onClose: () => void; onCrea
                     value={stage.color}
                     onChange={(e) => {
                       const newStages = [...stages]
-                      newStages[i].color = e.target.value
+                      newStages[i] = { ...newStages[i], color: e.target.value }
                       setStages(newStages)
                     }}
                     className="w-8 h-8 rounded border border-gray-200 cursor-pointer"
@@ -454,7 +500,7 @@ function CreateFunnelModal({ onClose, onCreated }: { onClose: () => void; onCrea
                     value={stage.name}
                     onChange={(e) => {
                       const newStages = [...stages]
-                      newStages[i].name = e.target.value
+                      newStages[i] = { ...newStages[i], name: e.target.value }
                       setStages(newStages)
                     }}
                     className="input flex-1"
@@ -474,8 +520,14 @@ function CreateFunnelModal({ onClose, onCreated }: { onClose: () => void; onCrea
                     <option value="won">Ganho</option>
                     <option value="lost">Perda</option>
                   </select>
-                  {stages.length > 2 && (
-                    <button onClick={() => removeStage(i)} className="text-red-400 hover:text-red-600">
+                  {funnel && (
+                    <div className="flex flex-col">
+                      <button type="button" disabled={i === 0} onClick={() => moveStage(i, -1)} aria-label={`Subir etapa ${i + 1}`} className="text-xs leading-none text-gray-400 hover:text-gray-700 disabled:opacity-30">▲</button>
+                      <button type="button" disabled={i === stages.length - 1} onClick={() => moveStage(i, 1)} aria-label={`Descer etapa ${i + 1}`} className="text-xs leading-none text-gray-400 hover:text-gray-700 disabled:opacity-30">▼</button>
+                    </div>
+                  )}
+                  {stages.length > (funnel ? 1 : 2) && (
+                    <button onClick={() => removeStage(i)} aria-label={`Remover etapa ${i + 1}`} className="text-red-400 hover:text-red-600">
                       <X size={16} />
                     </button>
                   )}
@@ -491,7 +543,7 @@ function CreateFunnelModal({ onClose, onCreated }: { onClose: () => void; onCrea
         <div className="flex gap-3 mt-6">
           <button onClick={onClose} className="btn-secondary flex-1">Cancelar</button>
           <button onClick={handleCreate} disabled={saving} className="btn-primary flex-1">
-            {saving ? 'Criando...' : 'Criar funil'}
+            {saving ? (funnel ? 'Salvando...' : 'Criando...') : (funnel ? 'Salvar funil' : 'Criar funil')}
           </button>
         </div>
       </div>

@@ -458,6 +458,9 @@ func execContactCleanupIfTableExists(tx *sql.Tx, tableName, query string, args .
 }
 
 // AddTagToContact adds a tag to a contact in the same company.
+// ErrContactOrTagNotFound means one of them is missing or belongs to another company.
+var ErrContactOrTagNotFound = errors.New("contact or tag not found")
+
 func (s *ContactService) AddTagToContact(contactID, tagID, companyID string) error {
 	result, err := s.db.Exec(`
 		INSERT INTO contact_tags (contact_id, tag_id)
@@ -485,7 +488,7 @@ func (s *ContactService) AddTagToContact(contactID, tagID, companyID string) err
 			return err
 		}
 		if !validAssociation {
-			return fmt.Errorf("contact or tag not found")
+			return ErrContactOrTagNotFound
 		}
 	}
 	return nil

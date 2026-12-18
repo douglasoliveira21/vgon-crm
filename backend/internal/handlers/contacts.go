@@ -623,8 +623,11 @@ func AddContactTag(svc *services.Container) fiber.Handler {
 		if _, err := uuid.Parse(body.TagID); err != nil {
 			return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "Tag inválida"})
 		}
-		if err := svc.Contact.AddTagToContact(contactID, body.TagID, companyID); err != nil {
-			return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": err.Error()})
+		if err := svc.Contact.AddTagToContact(contactID, body.TagID, companyID); errors.Is(err, services.ErrContactOrTagNotFound) {
+			return c.Status(fiber.StatusNotFound).JSON(fiber.Map{"error": "Contato ou etiqueta não encontrados"})
+		} else if err != nil {
+			log.Printf("[CONTACTS] failed to tag contact %s: %v", contactID, err)
+			return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "Não foi possível adicionar a etiqueta"})
 		}
 
 		safe.Go("bot-tag-added", func() { svc.Bot.TriggerTagAdded(companyID, contactID, body.TagID) })

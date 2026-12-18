@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/gofiber/fiber/v2"
+	"github.com/google/uuid"
 )
 
 var errorTexts = map[string]string{
@@ -41,6 +42,8 @@ func friendlyError(status int, text string) (int, string) {
 		return fiber.StatusNotFound, "Registro não encontrado"
 	case status >= 500 && (strings.Contains(text, "pq: ") || strings.Contains(text, "sql: ")):
 		return status, internalErrorText
+	case status >= 500 && strings.Contains(text, "Evolution API"):
+		return fiber.StatusBadGateway, whatsappUnreachable
 	}
 	if translated, ok := errorTexts[text]; ok {
 		return status, translated
@@ -54,6 +57,23 @@ func friendlyError(status int, text string) (int, string) {
 	return status, text
 }
 
+// brokenID tells whether the address carries an id that cannot exist. GLPI
+// tickets and entities are numbers, not ids of this system.
+func brokenID(c *fiber.Ctx) bool {
+	if strings.HasPrefix(c.Path(), "/api/glpi/") {
+		return false
+	}
+	for _, param := range c.Route().Params {
+		switch param {
+		case "id", "userId", "msgId", "tagId":
+			if _, err := uuid.Parse(c.Params(param)); err != nil {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func FriendlyErrors() fiber.Handler {
 	return func(c *fiber.Ctx) error {
 		if err := c.Next(); err != nil {
@@ -61,6 +81,10 @@ func FriendlyErrors() fiber.Handler {
 		}
 		response := c.Response()
 		status := response.StatusCode()
+		if status >= 500 && brokenID(c) {
+			log.Printf("[HTTP] %s %s %d with an invalid id", c.Method(), c.Path(), status)
+			return c.Status(fiber.StatusNotFound).JSON(fiber.Map{"error": "Registro não encontrado"})
+		}
 		body := response.Body()
 		if status < 400 || len(body) > 64*1024 || !strings.HasPrefix(string(response.Header.ContentType()), fiber.MIMEApplicationJSON) {
 			return nil
