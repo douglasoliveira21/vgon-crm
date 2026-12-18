@@ -384,7 +384,7 @@ func (s *EvolutionService) GetConnectionStatus(instanceName string) (string, err
 
 	respBody, _ := io.ReadAll(resp.Body)
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return "", fmt.Errorf("evolution send text returned %d: %s", resp.StatusCode, string(respBody))
+		return "", fmt.Errorf("evolution connection state returned %d: %s", resp.StatusCode, string(respBody))
 	}
 
 	var result map[string]interface{}

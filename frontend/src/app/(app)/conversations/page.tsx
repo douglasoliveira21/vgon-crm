@@ -336,6 +336,7 @@ export default function ConversationsPage() {
   // Read from async callbacks (recording stop, uploads) that would otherwise
   // see whichever conversation was open when the callback was created.
   const selectedConvRef = useRef<Conversation | null>(null)
+  const typingTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const composerRef = useRef<HTMLTextAreaElement>(null)
   const [showContactPanel, setShowContactPanel] = useState(false)
   const [hasMoreConversations, setHasMoreConversations] = useState(false)
@@ -519,6 +520,13 @@ export default function ConversationsPage() {
   useEffect(() => {
     selectedConvRef.current = selectedConv
   }, [selectedConv])
+
+  // The indicator belongs to the chat it came from.
+  useEffect(() => {
+    setContactTyping(false)
+    setContactRecording(false)
+    if (typingTimerRef.current) clearTimeout(typingTimerRef.current)
+  }, [selectedConv?.id])
 
   // Media links are signed and expire within minutes, but a message stays on
   // screen for hours. Playing, reopening or downloading it after that failed
@@ -745,12 +753,15 @@ export default function ConversationsPage() {
       if (selectedConv && data.conversation_id === selectedConv.id) {
         setContactTyping(data.is_typing)
         setContactRecording(data.is_recording || false)
-        if (data.is_typing) {
-          setTimeout(() => {
-            setContactTyping(false)
-            setContactRecording(false)
-          }, 5000)
-        }
+        // One timer for the last notice: an older one turned the indicator off
+        // while the contact was still typing.
+        if (typingTimerRef.current) clearTimeout(typingTimerRef.current)
+        typingTimerRef.current = data.is_typing
+          ? setTimeout(() => {
+              setContactTyping(false)
+              setContactRecording(false)
+            }, 5000)
+          : null
       }
     }
 

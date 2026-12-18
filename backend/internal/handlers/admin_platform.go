@@ -144,7 +144,7 @@ func RetryPlatformIncident(svc *services.Container) fiber.Handler {
 		if retryErr != nil {
 			metadata["error"] = retryErr.Error()
 			logAuditEvent(svc.DB, c, "admin.incident.retry.failed", "audit_log", c.Params("id"), metadata)
-			return c.Status(502).JSON(fiber.Map{"error": retryErr.Error(), "status": status})
+			return c.Status(502).JSON(fiber.Map{"error": whatsappUnreachable, "status": status})
 		}
 		logAuditEvent(svc.DB, c, "admin.incident.retry", "audit_log", c.Params("id"), metadata)
 		return c.JSON(fiber.Map{"message": "Verificação executada", "status": status})

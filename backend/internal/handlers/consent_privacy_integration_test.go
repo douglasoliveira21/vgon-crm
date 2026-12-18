@@ -208,3 +208,14 @@ func TestCampaignOfSuspendedCompanyWaits(t *testing.T) {
 	}
 	e.want("campaign", e.text(`SELECT c.status || cc.status FROM campaigns c JOIN campaign_contacts cc ON cc.campaign_id = c.id WHERE c.id = $1`, campaign), "sendingpending")
 }
+
+func TestBrokenAddressesAreNotFound(t *testing.T) {
+	e := newEnv(t)
+	admin := e.user("admin")
+	for _, path := range []string{"/api/contacts/abc", "/api/conversations/abc", "/api/bot-flows/abc", "/api/deals/abc"} {
+		status, out := e.call(admin, "GET", path, nil)
+		if status >= 500 || strings.Contains(fmt.Sprint(out), "pq:") {
+			t.Errorf("%s = %d %v", path, status, out)
+		}
+	}
+}

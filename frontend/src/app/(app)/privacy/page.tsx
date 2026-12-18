@@ -14,6 +14,7 @@ type PrivacyRequest = {
   request_type: 'access' | 'correction' | 'deletion'
   status: string
   due_at?: string
+  notes?: string
   created_at: string
 }
 
@@ -212,6 +213,7 @@ export default function PrivacyPage() {
               <span className={`badge ${request.status === 'completed' ? 'badge-green' : 'badge-yellow'}`}>{request.status === 'completed' ? 'Concluída' : 'Pendente'}</span>
               <span className="font-medium text-gray-900 dark:text-white">{requestLabels[request.request_type]}</span>
               <span className="text-gray-500">{request.contact_name || request.requester_name || request.requester_email}</span>
+              {request.notes && <span className="w-full text-xs text-gray-500 dark:text-gray-400 sm:order-last">Observações: {request.notes}</span>}
               <span className="flex-1 text-xs text-gray-400">{request.due_at ? `Prazo: ${new Date(request.due_at).toLocaleDateString('pt-BR')}` : ''}</span>
               {request.status !== 'completed' && (
                 <button type="button" onClick={() => completeRequest(request)} className="btn-secondary py-1.5 text-xs"><CheckCircle2 size={14} /> Concluir</button>

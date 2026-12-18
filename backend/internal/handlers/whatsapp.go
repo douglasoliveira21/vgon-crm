@@ -94,7 +94,8 @@ func GetWhatsAppStatus(svc *services.Container) fiber.Handler {
 
 		status, err := svc.Evolution.GetConnectionStatus(instanceName)
 		if err != nil {
-			return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": err.Error()})
+			log.Printf("[WHATSAPP] connection state of %s: %v", instanceName, err)
+			return c.Status(fiber.StatusBadGateway).JSON(fiber.Map{"error": whatsappUnreachable})
 		}
 
 		return c.JSON(fiber.Map{"status": status, "instance_name": instanceName})
