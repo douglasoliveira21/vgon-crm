@@ -6,6 +6,7 @@ import api from '@/lib/api'
 import { useQuery } from '@tanstack/react-query'
 import toast from 'react-hot-toast'
 import { Building2, Edit2, FileDown, Plus, Search, Trash2 } from 'lucide-react'
+import { useAuthStore } from '@/store/auth'
 
 interface CustomerCompany {
   id: string
@@ -82,6 +83,10 @@ export default function CompaniesPage() {
     }
   }
 
+  // Attendants and sellers see only their own conversations; the report has all of them.
+  const role = useAuthStore((state) => state.user?.role_slug) || ''
+  const canExportReport = !['agent', 'sales'].includes(role)
+
   const exportReport = async () => {
     try {
       const response = await api.get('/customer-companies/sla-report.csv', { responseType: 'blob' })
@@ -104,10 +109,12 @@ export default function CompaniesPage() {
           <p className="mt-1 text-sm text-gray-500">Cadastre empresas clientes, vincule contatos e defina SLA de atendimento.</p>
         </div>
         <div className="flex gap-2">
-          <button onClick={exportReport} className="btn-secondary">
-            <FileDown size={18} />
-            Exportar SLA
-          </button>
+          {canExportReport && (
+            <button onClick={exportReport} className="btn-secondary">
+              <FileDown size={18} />
+              Exportar SLA
+            </button>
+          )}
           <button onClick={() => { setEditing(null); setShowForm(true) }} className="btn-primary">
             <Plus size={18} />
             Nova empresa

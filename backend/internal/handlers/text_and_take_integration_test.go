@@ -109,3 +109,50 @@ func TestForgotPasswordSaysTheSameForEveryone(t *testing.T) {
 		t.Fatalf("registered %q, unknown %q", registered, unknown)
 	}
 }
+
+func TestOnlyAdminExportsContactData(t *testing.T) {
+	e := newEnv(t)
+	_, contact := e.conversation("open")
+	for _, role := range []string{"marketing", "agent", "sales", "supervisor", "finance"} {
+		if status, _ := e.call(e.user(role), "GET", "/api/contacts/"+contact+"/export", nil); status != 403 {
+			t.Fatalf("%s exported a contact: %d", role, status)
+		}
+	}
+	if status, _ := e.call(e.user("admin"), "GET", "/api/contacts/"+contact+"/export", nil); status != 200 {
+		t.Fatalf("admin export: %d", status)
+	}
+}
+
+func TestSLAReportFollowsWhatEachRoleSees(t *testing.T) {
+	e := newEnv(t)
+	var cc string
+	if err := e.db.QueryRow(`INSERT INTO customer_companies (company_id, name) VALUES ($1, 'Cliente') RETURNING id`, e.company).Scan(&cc); err != nil {
+		t.Fatal(err)
+	}
+	conv, contact := e.conversation("open")
+	e.exec(`UPDATE contacts SET customer_company_id = $1, name = 'Fulano' WHERE id = $2`, cc, contact)
+	e.exec(`UPDATE conversations SET assigned_to = $1 WHERE id = $2`, e.user("agent"), conv)
+	for _, role := range []string{"agent", "sales"} {
+		if status, _ := e.call(e.user(role), "GET", "/api/customer-companies/sla-report.csv", nil); status != 403 {
+			t.Fatalf("%s got the report: %d", role, status)
+		}
+	}
+	report := func(user string) string {
+		_, out := e.call(user, "GET", "/api/customer-companies/sla-report.csv", nil)
+		return fmt.Sprint(out["raw"])
+	}
+	if strings.Contains(report(e.user("supervisor")), "Fulano") {
+		t.Fatal("a supervisor saw a conversation outside the supervised teams")
+	}
+	if !strings.Contains(report(e.user("admin")), "Fulano") {
+		t.Fatal("the administrator lost the conversation")
+	}
+}
+
+func TestListsHaveAMaximumSize(t *testing.T) {
+	e := newEnv(t)
+	_, out := e.call(e.user("admin"), "GET", "/api/contacts?limit=100000000", nil)
+	if fmt.Sprint(out["limit"]) != "500" {
+		t.Fatalf("limit = %v", out["limit"])
+	}
+}

@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/evocrm/backend/internal/middleware"
 	"github.com/evocrm/backend/internal/services"
 	"github.com/gofiber/fiber/v2"
 	"github.com/google/uuid"
@@ -273,6 +274,11 @@ func ExportCustomerCompanySLAReport(svc *services.Container) fiber.Handler {
 		if customerCompanyID != "" {
 			filter = " AND cc.id = $2"
 			args = append(args, customerCompanyID)
+		}
+		// A supervisor gets the conversations of the supervised teams, as on screen.
+		if role, _ := c.Locals("role_slug").(string); middleware.RestrictedConversations(role) {
+			args = append(args, c.Locals("user_id").(string))
+			filter += " AND " + middleware.ConversationVisibilitySQL(role, "conv", len(args))
 		}
 
 		rows, err := svc.DB.Query(`

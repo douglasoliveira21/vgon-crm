@@ -8,6 +8,7 @@ import toast from 'react-hot-toast'
 import { Search, Plus, Edit2, Trash2, MapPin, MessageSquare, X, ShieldCheck, Download, History, GitMerge, Tag } from 'lucide-react'
 import { SafeImage } from '@/components/safe-image'
 import { PageHeader, EmptyState } from '@/components/ui/design-system'
+import { useAuthStore } from '@/store/auth'
 
 const PAGE_SIZE = 25
 
@@ -493,6 +494,8 @@ function ContactPrivacyModal({
   const [reason, setReason] = useState(contact.opt_out_reason || '')
   const [consentText, setConsentText] = useState(contact.consent_text || '')
   const [saving, setSaving] = useState(false)
+  // The export holds every message and internal note: administrators only.
+  const canExport = ['admin', 'super-admin'].includes(useAuthStore((state) => state.user?.role_slug) || '')
   const [loadingAudit, setLoadingAudit] = useState(true)
   const [consents, setConsents] = useState<Array<any>>([])
   const [audit, setAudit] = useState<Array<any>>([])
@@ -708,10 +711,12 @@ function ContactPrivacyModal({
                 Opt-out impede campanhas e registra a solicitação do titular.
               </p>
             </div>
-            <button type="button" onClick={exportContact} className="btn-secondary w-full justify-center">
-              <Download size={16} />
-              Exportar dados LGPD
-            </button>
+            {canExport && (
+              <button type="button" onClick={exportContact} className="btn-secondary w-full justify-center">
+                <Download size={16} />
+                Exportar dados LGPD
+              </button>
+            )}
           </div>
         </div>
       </div>

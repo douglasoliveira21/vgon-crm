@@ -52,10 +52,16 @@ func normalizeOutgoingWhatsAppLinks(message string) string {
 	})
 }
 
+// maxPageSize is well above what any screen asks for, and keeps one request
+// from loading the whole base at once.
+const maxPageSize = 500
+
 // pageLimits reads limit and offset; the database refuses negative ones.
 func pageLimits(c *fiber.Ctx) (limit, offset int) {
 	if limit = c.QueryInt("limit", 50); limit <= 0 {
 		limit = 50
+	} else if limit > maxPageSize {
+		limit = maxPageSize
 	}
 	if offset = c.QueryInt("offset", 0); offset < 0 {
 		offset = 0
