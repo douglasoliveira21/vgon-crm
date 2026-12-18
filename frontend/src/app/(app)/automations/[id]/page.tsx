@@ -711,8 +711,8 @@ export default function FlowEditorPage() {
         }
       `}</style>
       {/* Top bar */}
-      <div className="bg-white border-b border-gray-200 px-4 py-2 flex items-center justify-between flex-shrink-0 z-10">
-        <div className="flex items-center gap-3">
+      <div className="bg-white border-b border-gray-200 px-4 py-2 flex flex-wrap items-center justify-between gap-2 flex-shrink-0 z-10">
+        <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1">
           <button onClick={() => router.push('/automations')} className="p-2 text-gray-400 hover:text-gray-600 rounded-lg hover:bg-gray-100">
             <ArrowLeft size={18} />
           </button>
@@ -720,10 +720,10 @@ export default function FlowEditorPage() {
             type="text"
             value={name}
             onChange={(e) => setName(e.target.value)}
-            className="text-base font-semibold text-gray-900 border-none outline-none bg-transparent w-48"
+            className="text-base font-semibold text-gray-900 border-none outline-none bg-transparent w-40 sm:w-48"
             placeholder="Nome da automação..."
           />
-          <span className="text-gray-300">|</span>
+          <span className="hidden text-gray-300 sm:inline">|</span>
           <div className="flex items-center gap-1.5">
             <span className="text-xs text-gray-400">🤖 Bot:</span>
             <input
@@ -735,7 +735,7 @@ export default function FlowEditorPage() {
             />
           </div>
         </div>
-        <div className="flex items-center gap-3">
+        <div className="flex flex-wrap items-center gap-3">
           <label className="flex items-center gap-1.5 text-xs text-gray-500">
             <span>Prioridade</span>
             <input

@@ -185,16 +185,16 @@ export default function CampaignsPage() {
 
           return (
           <div key={campaign.id} className="card p-5">
-            <div className="flex items-center justify-between">
-              <div>
-                <div className="flex items-center gap-3">
+            <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+              <div className="min-w-0">
+                <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
                   <h3 className="font-semibold text-gray-900">{campaign.name}</h3>
                   {getStatusBadge(campaign.status)}
                   <span className={`badge ${campaign.approval_status === 'approved' ? 'badge-green' : 'badge-yellow'}`}>
                     {campaign.approval_status === 'approved' ? 'Aprovada' : 'Aguardando aprovação'}
                   </span>
                 </div>
-                <p className="text-sm text-gray-500 mt-1 flex items-center gap-4">
+                <p className="text-sm text-gray-500 mt-1 flex flex-wrap items-center gap-x-4 gap-y-1">
                   <span className="flex items-center gap-1"><Users size={14} /> {campaign.total_contacts} contatos</span>
                   <span className="flex items-center gap-1"><FileText size={14} /> {campaign.content_items?.length || 1} conteúdos</span>
                   <span className="flex items-center gap-1"><Send size={14} /> {campaign.sent_count} enviadas</span>
@@ -207,7 +207,7 @@ export default function CampaignsPage() {
                 </p>
               </div>
 
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2">
                 {(campaign.status === 'draft' || campaign.status === 'paused') && campaign.approval_status !== 'approved' && user?.role_slug !== 'marketing' && (
                   <button onClick={() => approveCampaign(campaign)} className="btn-primary text-sm py-2">
                     <ShieldCheck size={14} /> {campaign.scheduled_at ? 'Aprovar e agendar' : 'Aprovar'}

@@ -358,13 +358,14 @@ func AuthForgotPassword(svc *services.Container) fiber.Handler {
 			return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "Informe o e-mail"})
 		}
 
+		// The same answer whatever happened: a failure only for e-mails that
+		// exist told strangers which ones are registered.
 		if err := svc.Auth.RequestPasswordReset(&req); err != nil {
 			log.Printf("[AUTH] password reset failed: %v", err)
-			return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "Não foi possível enviar o e-mail de recuperação. Tente novamente mais tarde."})
 		}
 
 		return c.JSON(fiber.Map{
-			"message": "If this email exists, a password reset link was sent",
+			"message": "Se o e-mail estiver cadastrado, enviamos o link de recuperação.",
 		})
 	}
 }

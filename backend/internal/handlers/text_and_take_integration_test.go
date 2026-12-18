@@ -2,6 +2,8 @@ package handlers
 
 import (
 	"fmt"
+	"io"
+	"net/http/httptest"
 	"strings"
 	"sync"
 	"testing"
@@ -83,5 +85,27 @@ func TestLongTextsGetAClearMessage(t *testing.T) {
 		if status != 400 || !strings.Contains(fmt.Sprint(out["error"]), "limite de") {
 			t.Errorf("%s %s = %d %v", r.method, r.path, status, out["error"])
 		}
+	}
+}
+
+func TestForgotPasswordSaysTheSameForEveryone(t *testing.T) {
+	e := newEnv(t)
+	agent := e.user("agent")
+	app := fiber.New()
+	app.Post("/forgot", AuthForgotPassword(e.svc))
+	answer := func(email string) string {
+		request := httptest.NewRequest("POST", "/forgot", strings.NewReader(fmt.Sprintf(`{"email": %q}`, email)))
+		request.Header.Set("Content-Type", "application/json")
+		response, err := app.Test(request, -1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		body, _ := io.ReadAll(response.Body)
+		return fmt.Sprint(response.StatusCode, " ", string(body))
+	}
+	// E-mail sending is not configured in tests, so the registered address fails inside.
+	registered, unknown := answer(agent+"@example.test"), answer("ninguem@example.test")
+	if registered != unknown || !strings.HasPrefix(registered, "200") {
+		t.Fatalf("registered %q, unknown %q", registered, unknown)
 	}
 }
